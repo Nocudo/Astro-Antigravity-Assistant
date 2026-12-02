@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wake_auto_send": True,
     "wake_new_conversation": True,
     "wake_require_prefix": False,
+    "mesh_api_enabled": True,
+    "mesh_api_port": 5765,
+    "mesh_api_token": "",
     "include_cli_conversations": False,
     "voice_language": "es-CO",
     "audio_device_index": None,
@@ -62,6 +66,7 @@ class ConfigManager:
         self.load()
 
     def load(self) -> dict[str, Any]:
+        needs_save = False
         if self._path.exists():
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
@@ -71,6 +76,16 @@ class ConfigManager:
                     self._data = merged
             except Exception:
                 self._data = dict(DEFAULT_CONFIG)
+                needs_save = True
+        else:
+            needs_save = True
+
+        if not str(self._data.get("mesh_api_token") or "").strip():
+            self._data["mesh_api_token"] = secrets.token_hex(16)
+            needs_save = True
+
+        if needs_save:
+            self.save()
         return dict(self._data)
 
     def save(self) -> None:

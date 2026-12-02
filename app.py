@@ -48,6 +48,7 @@ from backend.app_launcher import launch_local_app
 from backend.assets_gen import ensure_assets
 from backend.audio_input import VoiceDictationEngine
 from backend.config import APP_DISPLAY_NAME, ConfigManager, get_config_dir
+from backend.mesh_api import MeshApiServer
 from backend.monitor import AntigravityMonitor
 from backend.notifier import AlertNotifier
 from backend.startup import (
@@ -396,6 +397,11 @@ class AssistantApp:
         self.window: webview.Window | None = None
         self.tray: pystray.Icon | None = None
         self.hotkey = GlobalHotkeyListener(self.toggle_orb_or_show)
+        self.mesh_api = MeshApiServer(
+            get_snapshot=self._get_snapshot_copy,
+            get_token=lambda: str(self.config.get("mesh_api_token") or ""),
+            port=int(self.config.get("mesh_api_port") or 5765),
+        )
 
         self._hwnd: int | None = None
         self._scale: float = 1.25
@@ -431,6 +437,10 @@ class AssistantApp:
             "conversations": [],
             "recent_completions": [],
         }
+
+    def _get_snapshot_copy(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._snapshot)
 
     # ==================== BACKGROUND MONITOR LOOP ====================
     def _monitor_loop(self) -> None:
@@ -879,6 +889,10 @@ class AssistantApp:
             self.hotkey.stop()
         except Exception:
             pass
+        try:
+            self.mesh_api.stop()
+        except Exception:
+            pass
         if self.tray:
             try:
                 self.tray.stop()
@@ -1075,6 +1089,8 @@ class AssistantApp:
         threading.Thread(target=self._focus_watch_loop, name="FocusWatchLoop", daemon=True).start()
         self.hotkey.start()
         self._start_tray()
+        if bool(self.config.get("mesh_api_enabled", True)):
+            self.mesh_api.start()
         if bool(self.config.get("wake_word_enabled", True)):
             self.wake.start()
 
@@ -1200,6 +1216,31 @@ def run_self_test() -> int:
     model_dir = ensure_vosk_model()
     assert is_vosk_model_ready(model_dir), f"Vosk model not ready at {model_dir}"
     print(f"[OK] Vosk offline model ready: {model_dir.name}")
+
+    import urllib.error
+    import urllib.request
+
+    test_token = "selftest_token_12345"
+    srv = MeshApiServer(get_snapshot=lambda: snap, get_token=lambda: test_token, port=0, bind_host="127.0.0.1")
+    port = srv.start()
+    assert port > 0, "MeshApiServer failed to start"
+    try:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3)
+            raise AssertionError("Expected 401 without token")
+        except urllib.error.HTTPError as err:
+            assert err.code == 401, f"Expected 401, got {err.code}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/status",
+            headers={"X-Astro-Token": test_token},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data.get("ok") is True
+    finally:
+        srv.stop()
+    print(f"[OK] MeshApiServer auth (401/200) passed on port {port}")
 
     print(f"[OK] Windows startup enabled: {is_startup_enabled()}")
     print("=== ALL SELF-TESTS PASSED ===")
