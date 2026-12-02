@@ -6,6 +6,17 @@ import re
 import unicodedata
 from typing import Any
 
+from backend.app_launcher import resolve_app
+
+_AI_TASK_HINT_RE = re.compile(
+    r"\b(?:resume|resumen|analiza|explica|corrige|arregla|programa|crea|escribe|archivo|codigo|script|servidor|proyecto|bug|error|descarga|traduce|compara|refactoriza)\b",
+    re.IGNORECASE,
+)
+_GENERIC_MUSIC_QUERY_RE = re.compile(
+    r"^(?:la\s+|una?\s+|algo\s+de\s+)?m[uú]sica(?:\s+por\s+favor)?$",
+    re.IGNORECASE,
+)
+
 
 def _normalize(text: str) -> str:
     s = (text or "").strip().lower()
@@ -161,7 +172,73 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
         remainder = current_chat_match.group(1).strip()
         return {"action": "send_current", "prompt": remainder, "target_hint": ""}
 
+    app_cmd = match_open_app_command(stripped)
+    if app_cmd is not None:
+        return app_cmd
+
     return {"action": "send_prompt", "prompt": stripped, "target_hint": ""}
+
+
+def match_open_app_command(stripped: str) -> dict[str, Any] | None:
+    """Detect requests to open standalone local/web apps (e.g. YouTube, YouTube Music, WhatsApp)."""
+    clean = (stripped or "").strip().rstrip(".!?")
+    if not clean:
+        return None
+    norm_clean = _normalize(clean)
+    if _AI_TASK_HINT_RE.search(norm_clean):
+        return None
+
+    app_query = ""
+    search_query = ""
+
+    m_in_app = re.match(
+        r"^(?:pon|pone|ponme|reproduce|busca|buscar|escucha|escuchar)\s+(.+?)\s+en\s+(.+)$",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    if m_in_app:
+        search_query = m_in_app.group(1).strip()
+        app_query = re.sub(r"^(?:el|la|los|las)\s+", "", m_in_app.group(2).strip(), flags=re.IGNORECASE)
+        if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
+            search_query = ""
+    else:
+        m_open_and_play = re.match(
+            r"^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+(.+?)\s+y\s+(?:pon|pone|reproduce|busca)\s+(.+)$",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        if m_open_and_play:
+            app_query = re.sub(r"^(?:el|la)\s+", "", m_open_and_play.group(1).strip(), flags=re.IGNORECASE)
+            search_query = m_open_and_play.group(2).strip()
+            if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
+                search_query = ""
+        elif re.match(r"^(?:pon|pone|ponme|reproduce|escucha)\s+(?:la\s+|algo\s+de\s+)?m[uú]sica(?:\s+por\s+favor)?$", norm_clean):
+            app_query = "youtube music"
+            search_query = ""
+        else:
+            m_direct = re.match(
+                r"^(?:abre|abrir|abreme|lanza|inicia|ejecuta|pon|pone|ponme)\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
+                clean,
+                flags=re.IGNORECASE,
+            )
+            if m_direct:
+                app_query = m_direct.group(1).strip()
+
+    if not app_query:
+        return None
+
+    resolved = resolve_app(app_query, search_query=search_query)
+    if resolved is None:
+        return None
+
+    return {
+        "action": "open_app",
+        "prompt": stripped,
+        "target_hint": "",
+        "app_query": app_query,
+        "search_query": search_query,
+        "display": resolved["display"],
+    }
 
 
 def build_spoken_status(snapshot: dict[str, Any]) -> str:

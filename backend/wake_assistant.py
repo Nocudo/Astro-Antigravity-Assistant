@@ -54,6 +54,8 @@ WAKE_DECOY_WORDS = (
     "estos",
     "hasta",
     "hazlo",
+    "atrás",
+    "atras",
     "hacia",
     "así",
     "aquí",
@@ -330,6 +332,12 @@ class WakeWordAssistant:
                 callback=_cb,
             )
             stream.start()
+            try:
+                dev_info = sd.query_devices(dev if dev is not None else sd.default.device[0])
+                dev_name = dev_info.get("name", "?") if isinstance(dev_info, dict) else "?"
+            except Exception:
+                dev_name = "?"
+            LOG.info("Wake audio stream opened on device=%r (%s)", dev, dev_name)
             with self._lock:
                 self._stream = stream
             return True
@@ -432,8 +440,9 @@ class WakeWordAssistant:
         samples: np.ndarray,
         noise_floor: float,
         require_prefix: bool,
+        s1_conf: float = 0.0,
     ) -> tuple[bool, str]:
-        """Stage-2 verification: energy, speech-band spectrum, and open-vocabulary word confidence."""
+        """Stage-2 verification: energy, speech-band spectrum, clipped-mic normalization, and open-vocab confidence."""
         if samples.size < 1600:
             return False, "too_short"
 
@@ -445,18 +454,24 @@ class WakeWordAssistant:
         if band_ratio < 0.35:
             return False, f"non_speech_band:{band_ratio:.2f}"
 
+        # Soft-normalize overdriven / clipped microphones (e.g. rms 0.35-0.47 on desktop Realtek)
+        open_samples = samples
+        if peak_rms > 0.18:
+            gain = 0.12 / peak_rms
+            open_samples = np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
+
         open_rec.Reset()
-        open_rec.AcceptWaveform(samples.tobytes())
+        open_rec.AcceptWaveform(open_samples.tobytes())
         res = json.loads(open_rec.FinalResult() or "{}")
         words = res.get("result") or []
         full_text = str(res.get("text") or "").strip()
+        word_list = [str(w.get("word") or "").strip().lower() for w in words if str(w.get("word") or "").strip()]
 
         ww = self._wake_word
         accepted_tokens = {ww, f"{ww}s"}
         for idx, item in enumerate(words):
             word = str(item.get("word") or "").strip().lower()
-            is_atroz = (ww == "astro" and word == "atroz")
-            if word not in accepted_tokens and not is_atroz:
+            if word not in accepted_tokens:
                 continue
             conf = float(item.get("conf") or 0.0)
             dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
@@ -474,25 +489,30 @@ class WakeWordAssistant:
             if require_prefix and not has_prefix:
                 continue
 
-            if is_atroz:
-                # Colombian/rapid "Astro" can decode as "atroz" in 40MB open vocab after beating Stage-1 decoys
-                if has_prefix or peak_rms < max(0.040, noise_floor * 1.8) or conf < 0.50:
-                    continue
-                return True, f"{full_text} (atroz->astro conf={conf:.2f}, band={band_ratio:.2f})"
-
-            min_conf = 0.35 if has_prefix else 0.38
+            min_conf = 0.35
             if conf >= min_conf:
                 return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
+            if not require_prefix and ww == "astro" and s1_conf >= 0.88:
+                return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
             return False, f"low_conf:{full_text}:{conf:.2f}"
+
+        # Stage-2 fallback ONLY when Stage-1 beat all 72 decoy words cleanly in closed grammar
+        if not require_prefix and ww == "astro" and s1_conf >= 0.88 and len(word_list) <= 2:
+            if peak_rms >= max(0.040, noise_floor * 1.8) and any(
+                t in {"atroz", "atrás", "atras", "hazlo"} for t in word_list
+            ):
+                return True, f"{full_text} (homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
+            if peak_rms >= 0.22 and s1_conf >= 0.92 and (len(word_list) == 0 or set(word_list) <= {"cuatro"}):
+                return True, f"{full_text or '<clipped>'} (clipped_mic->astro s1={s1_conf:.2f}, rms={peak_rms:.2f})"
 
         return False, f"no_wake_in_open:{full_text}"
 
-    def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> bool:
+    def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> float:
         if peak_rms < self._wake_rms_thresh(noise_floor):
-            return False
+            return 0.0
         words = res.get("result") or []
         if not words:
-            return self._heard_wake_word(res.get("text", ""))
+            return 0.80 if self._heard_wake_word(res.get("text", "")) else 0.0
         ww = self._wake_word
         for idx, item in enumerate(words):
             w = str(item.get("word") or "").strip().lower()
@@ -501,8 +521,8 @@ class WakeWordAssistant:
             conf = float(item.get("conf") or 0.0)
             has_prefix = idx > 0 and str(words[idx - 1].get("word") or "").strip().lower() in WAKE_PREFIXES
             if conf >= (0.55 if has_prefix else 0.68):
-                return True
-        return False
+                return conf
+        return 0.0
 
     def _transcribe_pcm(self, pcm_bytes: bytes, language: str) -> str:
         audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
@@ -606,10 +626,12 @@ class WakeWordAssistant:
             pcm_bytes = chunk.tobytes()
             candidate = False
             from_final = False
+            s1_conf = 0.0
             partial_thresh = max(0.014, noise_floor * 1.55 + 0.005)
             if wake_rec.AcceptWaveform(pcm_bytes):
                 res = json.loads(wake_rec.Result() or "{}")
-                if self._stage1_final_hit(res, peak_recent_rms, noise_floor):
+                s1_conf = self._stage1_final_hit(res, peak_recent_rms, noise_floor)
+                if s1_conf > 0.0:
                     candidate = True
                     from_final = True
                 partial_wake_hits = 0
@@ -622,6 +644,7 @@ class WakeWordAssistant:
                     partial_wake_hits += 1
                     if has_prefix or partial_wake_hits >= 2:
                         candidate = True
+                        s1_conf = 0.85
                 else:
                     partial_wake_hits = 0
 
@@ -637,6 +660,7 @@ class WakeWordAssistant:
                 samples=ring_samples,
                 noise_floor=noise_floor,
                 require_prefix=req_prefix,
+                s1_conf=s1_conf,
             )
             if not ok_wake:
                 if from_final:

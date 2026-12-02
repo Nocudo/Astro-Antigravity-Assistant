@@ -44,6 +44,7 @@ import pystray
 import webview
 
 from backend.antigravity_bridge import open_conversation_in_antigravity, send_prompt_to_antigravity
+from backend.app_launcher import launch_local_app
 from backend.assets_gen import ensure_assets
 from backend.audio_input import VoiceDictationEngine
 from backend.config import APP_DISPLAY_NAME, ConfigManager, get_config_dir
@@ -700,6 +701,22 @@ class AssistantApp:
             self.wake.set_transient_message(res.get("message") or "Antigravity enfocado", 3.0)
             return
 
+        if action == "open_app":
+            res = launch_local_app(
+                cmd.get("app_query") or "",
+                search_query=cmd.get("search_query") or "",
+            )
+            LOG.info("Astro local app launch: %s -> %s", cmd.get("display"), res)
+            if res.get("ok"):
+                self._play_wake_sound("sent")
+                msg = str(res.get("message") or f"Abriendo {cmd.get('display')}")
+                self.wake.set_transient_message(f"✓ {msg}", 3.5)
+                self._speak_astro(msg)
+            else:
+                self._play_wake_sound("cancel")
+                self.wake.set_transient_message(res.get("error") or "No pude abrir la aplicación", 3.5)
+            return
+
         if action == "new_chat":
             if not prompt:
                 res = open_conversation_in_antigravity("", new_conversation=True, focus=False)
@@ -988,6 +1005,15 @@ class AssistantApp:
                 new_conversation: bool = False,
                 auto_send: bool = True,
             ) -> dict[str, Any]:
+                if not target_title and not new_conversation:
+                    parsed = parse_voice_command(prompt, wake_word=str(app.config.get("wake_word") or "astro"))
+                    if parsed.get("action") == "open_app":
+                        res = launch_local_app(
+                            parsed.get("app_query") or "",
+                            search_query=parsed.get("search_query") or "",
+                        )
+                        LOG.info("HUD local app launch: %s -> %s", parsed.get("display"), res)
+                        return res
                 app._suppress_blur_until = time.time() + 1.2
                 return send_prompt_to_antigravity(
                     prompt=prompt,
