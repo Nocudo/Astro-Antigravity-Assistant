@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Astro" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/astro_cyan</item>
+        <item name="colorSecondary">@color/astro_violet</item>
+        <item name="android:colorBackground">@color/astro_bg</item>
+        <item name="android:statusBarColor">@color/astro_bg</item>
+        <item name="android:navigationBarColor">@color/astro_bg</item>
+        <item name="android:windowBackground">@color/astro_bg</item>
+    </style>
+
+    <style name="Theme.Astro.Translucent" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Astro</string>
+    <string name="wake_service_channel_name">Astro Escucha Activa</string>
+    <string name="wake_service_notif_title">Astro escuchando («Astro»)</string>
+    <string name="wake_service_notif_body">Di «Astro» desde cualquier pantalla para abrir apps o hablar con Antigravity</string>
+</resources>
