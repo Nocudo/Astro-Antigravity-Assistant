@@ -102,7 +102,7 @@ class AstroWakeService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
-        statusSummary = "Cargando modelo de voz..."
+        statusSummary = "Cargando..."
         prefs = AstroPrefs(this)
         sounds = SoundEffects(this)
         capturer = SpeechCommandCapturer(this)
@@ -114,7 +114,9 @@ class AstroWakeService : Service() {
             onTapOrb = { triggerListenSession() },
             onCancelSheet = { cancelActiveCapture() },
             onSwitchNode = {
-                val next = if (prefs.defaultNode == "miguel") "miguel2" else "miguel"
+                val nodes = AstroPrefs.ORDERED_NODES
+                val idx = nodes.indexOf(prefs.defaultNode)
+                val next = nodes[(idx + 1) % nodes.size]
                 prefs.defaultNode = next
                 next
             },
@@ -144,7 +146,7 @@ class AstroWakeService : Service() {
                 if (prefs.wakeEnabled) {
                     startWakeThread()
                 } else {
-                    statusSummary = "En espera (escucha pasiva pausada)"
+                    statusSummary = "Pausado"
                 }
             } catch (exc: Exception) {
                 Log.e(TAG, "Failed loading Vosk model", exc)
@@ -219,7 +221,7 @@ class AstroWakeService : Service() {
     private fun startWakeThread() {
         if (wakeThread?.isAlive == true || voskModel == null) return
         if (!hasRecordAudioPermission()) {
-            statusSummary = "Falta permiso de micrófono"
+            statusSummary = "Sin micrófono"
             return
         }
         stopRequested.set(false)
@@ -227,7 +229,7 @@ class AstroWakeService : Service() {
         val thread = Thread({ runWakeLoop(model) }, "AstroAndroidWakeLoop").apply { isDaemon = true }
         wakeThread = thread
         thread.start()
-        statusSummary = "Escuchando («Astro»)"
+        statusSummary = "Activo"
     }
 
     private fun stopWakeThread() {
@@ -309,7 +311,7 @@ class AstroWakeService : Service() {
                         Thread.sleep(1500L)
                         continue
                     }
-                    statusSummary = "Escuchando («Astro»)"
+                    statusSummary = "Activo"
                 }
 
                 val read = recorder.read(chunk, 0, chunk.size)
@@ -434,7 +436,7 @@ class AstroWakeService : Service() {
         }
         if (!activelyCapturing.compareAndSet(false, true)) return
 
-        statusSummary = "Escuchando instrucción..."
+        statusSummary = "Escuchando..."
         sounds.playWake()
         overlay.showGeminiSheet(prefs.defaultNode)
 
@@ -467,7 +469,7 @@ class AstroWakeService : Service() {
     private fun finishCapture() {
         lastWakeTs = System.currentTimeMillis()
         activelyCapturing.set(false)
-        statusSummary = if (prefs.wakeEnabled) "Escuchando («Astro»)" else "Pausado"
+        statusSummary = if (prefs.wakeEnabled) "Activo" else "Pausado"
     }
 
     private fun executeCommand(cmd: VoiceCommand) {

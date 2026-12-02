@@ -4,15 +4,17 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.widget.Button
+import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
-import android.widget.RadioButton
-import android.widget.RadioGroup
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.button.MaterialButton
 import com.nocudo.astro.R
 import com.nocudo.astro.audio.AstroWakeService
 import com.nocudo.astro.data.AstroPrefs
@@ -27,10 +30,13 @@ import com.nocudo.astro.domain.VoiceCommand
 import com.nocudo.astro.domain.VoiceCommandRouter
 import com.nocudo.astro.launcher.AndroidAppLauncher
 import com.nocudo.astro.mesh.MeshBridgeClient
+import com.nocudo.astro.mesh.MeshStatusResult
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** Control hub for permissions, Tailscale PC connection (miguel/miguel2), and Astro voice settings. */
+/** Minimalist control hub for Astro voice activation and the 4-node Tailscale mesh. */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: AstroPrefs
@@ -40,16 +46,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvServiceState: TextView
     private lateinit var tvPermStatus: TextView
     private lateinit var tvMeshStatus: TextView
+    private lateinit var tvTokenHint: TextView
+    private lateinit var cardPerms: LinearLayout
+    private lateinit var llSettingsPanel: LinearLayout
+
     private lateinit var swWakeEnabled: SwitchCompat
     private lateinit var swOrbEnabled: SwitchCompat
     private lateinit var swTtsEnabled: SwitchCompat
     private lateinit var swStrictPrefix: SwitchCompat
-    private lateinit var rgDefaultNode: RadioGroup
-    private lateinit var rbMiguel: RadioButton
-    private lateinit var rbMiguel2: RadioButton
+
+    private lateinit var nodeChips: Map<String, TextView>
+    private var liveStatuses: Map<String, MeshStatusResult> = emptyMap()
+
     private lateinit var etQuickPrompt: EditText
     private lateinit var etMiguelHost: EditText
     private lateinit var etMiguel2Host: EditText
+    private lateinit var etS24Host: EditText
+    private lateinit var etA54Host: EditText
     private lateinit var etMeshToken: EditText
 
     private val permLauncher = registerForActivityResult(
@@ -96,22 +109,36 @@ class MainActivity : AppCompatActivity() {
         intent.getStringExtra("mesh_token")?.takeIf { it.isNotBlank() }?.let { prefs.meshToken = it }
         intent.getStringExtra("miguel_host")?.takeIf { it.isNotBlank() }?.let { prefs.miguelHost = it }
         intent.getStringExtra("miguel2_host")?.takeIf { it.isNotBlank() }?.let { prefs.miguel2Host = it }
+        intent.getStringExtra("s24_host")?.takeIf { it.isNotBlank() }?.let { prefs.s24Host = it }
+        intent.getStringExtra("a54_host")?.takeIf { it.isNotBlank() }?.let { prefs.a54Host = it }
     }
 
     private fun bindViews() {
         tvServiceState = findViewById(R.id.tvServiceState)
         tvPermStatus = findViewById(R.id.tvPermStatus)
         tvMeshStatus = findViewById(R.id.tvMeshStatus)
+        tvTokenHint = findViewById(R.id.tvTokenHint)
+        cardPerms = findViewById(R.id.cardPerms)
+        llSettingsPanel = findViewById(R.id.llSettingsPanel)
+
         swWakeEnabled = findViewById(R.id.swWakeEnabled)
         swOrbEnabled = findViewById(R.id.swOrbEnabled)
         swTtsEnabled = findViewById(R.id.swTtsEnabled)
         swStrictPrefix = findViewById(R.id.swStrictPrefix)
-        rgDefaultNode = findViewById(R.id.rgDefaultNode)
-        rbMiguel = findViewById(R.id.rbMiguel)
-        rbMiguel2 = findViewById(R.id.rbMiguel2)
+
+        nodeChips = linkedMapOf(
+            "miguel" to findViewById(R.id.chipNodeMiguel),
+            "miguel2" to findViewById(R.id.chipNodeMiguel2),
+            "s24" to findViewById(R.id.chipNodeS24),
+            "a54" to findViewById(R.id.chipNodeA54),
+            "local" to findViewById(R.id.chipNodeLocal),
+        )
+
         etQuickPrompt = findViewById(R.id.etQuickPrompt)
         etMiguelHost = findViewById(R.id.etMiguelHost)
         etMiguel2Host = findViewById(R.id.etMiguel2Host)
+        etS24Host = findViewById(R.id.etS24Host)
+        etA54Host = findViewById(R.id.etA54Host)
         etMeshToken = findViewById(R.id.etMeshToken)
     }
 
@@ -120,14 +147,28 @@ class MainActivity : AppCompatActivity() {
         swOrbEnabled.isChecked = prefs.floatingOrbEnabled
         swTtsEnabled.isChecked = prefs.ttsEnabled
         swStrictPrefix.isChecked = prefs.requirePrefix
-        if (prefs.defaultNode == "miguel2") rbMiguel2.isChecked = true else rbMiguel.isChecked = true
+
         etMiguelHost.setText(prefs.miguelHost)
         etMiguel2Host.setText(prefs.miguel2Host)
-        etMeshToken.setText(prefs.meshToken)
+        etS24Host.setText(prefs.s24Host)
+        etA54Host.setText(prefs.a54Host)
+
+        if (prefs.hasPreconfiguredToken) {
+            etMeshToken.setText("")
+            etMeshToken.hint = "Token preconfigurado"
+            tvTokenHint.text = "✓ Token incluido"
+            tvTokenHint.visibility = View.VISIBLE
+        } else {
+            etMeshToken.setText(prefs.meshToken)
+            etMeshToken.hint = "Token"
+            tvTokenHint.visibility = View.GONE
+        }
+
+        updateNodeChipsUi()
     }
 
     private fun wireActions() {
-        findViewById<Button>(R.id.btnTriggerNow).setOnClickListener {
+        findViewById<MaterialButton>(R.id.btnTriggerNow).setOnClickListener {
             if (!hasMicPermission() || !Settings.canDrawOverlays(this)) {
                 grantMissingPermissions()
                 return@setOnClickListener
@@ -135,9 +176,14 @@ class MainActivity : AppCompatActivity() {
             AstroWakeService.startService(this, triggerListen = true)
         }
 
-        findViewById<Button>(R.id.btnGrantPerms).setOnClickListener { grantMissingPermissions() }
+        findViewById<MaterialButton>(R.id.btnToggleSettings).setOnClickListener {
+            llSettingsPanel.visibility =
+                if (llSettingsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
 
-        findViewById<Button>(R.id.btnSetDefaultAssist).setOnClickListener {
+        findViewById<MaterialButton>(R.id.btnGrantPerms).setOnClickListener { grantMissingPermissions() }
+
+        findViewById<MaterialButton>(R.id.btnSetDefaultAssist).setOnClickListener {
             try {
                 startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
             } catch (_: Exception) {
@@ -173,21 +219,55 @@ class MainActivity : AppCompatActivity() {
             refreshRunningServiceConfig()
         }
 
-        rgDefaultNode.setOnCheckedChangeListener { _, checkedId ->
-            prefs.defaultNode = if (checkedId == R.id.rbMiguel2) "miguel2" else "miguel"
+        nodeChips.forEach { (key, view) ->
+            view.setOnClickListener {
+                prefs.defaultNode = key
+                updateNodeChipsUi()
+            }
         }
 
         findViewById<TextView>(R.id.btnRefreshStatus).setOnClickListener { refreshMeshStatus() }
 
-        findViewById<Button>(R.id.btnSaveMesh).setOnClickListener {
+        findViewById<MaterialButton>(R.id.btnSaveMesh).setOnClickListener {
             prefs.miguelHost = etMiguelHost.text.toString().ifBlank { AstroPrefs.DEFAULT_MIGUEL_HOST }
             prefs.miguel2Host = etMiguel2Host.text.toString().ifBlank { AstroPrefs.DEFAULT_MIGUEL2_HOST }
-            prefs.meshToken = etMeshToken.text.toString().trim()
-            Toast.makeText(this, "Conexión guardada", Toast.LENGTH_SHORT).show()
+            prefs.s24Host = etS24Host.text.toString().ifBlank { AstroPrefs.DEFAULT_S24_HOST }
+            prefs.a54Host = etA54Host.text.toString().ifBlank { AstroPrefs.DEFAULT_A54_HOST }
+            val typedToken = etMeshToken.text.toString().trim()
+            if (typedToken.isNotEmpty() || !prefs.hasPreconfiguredToken) {
+                prefs.meshToken = typedToken
+            }
+            Toast.makeText(this, "Guardado", Toast.LENGTH_SHORT).show()
+            llSettingsPanel.visibility = View.GONE
             refreshMeshStatus()
         }
 
-        findViewById<Button>(R.id.btnSendQuick).setOnClickListener { sendQuickTextPrompt() }
+        findViewById<MaterialButton>(R.id.btnSendQuick).setOnClickListener { sendQuickTextPrompt() }
+        etQuickPrompt.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                sendQuickTextPrompt()
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun updateNodeChipsUi() {
+        val selected = prefs.defaultNode
+        nodeChips.forEach { (key, chip) ->
+            val isSelected = key == selected
+            val status = liveStatuses[key]
+            val dot = when {
+                status == null -> ""
+                status.ok -> "● "
+                else -> "○ "
+            }
+            chip.text = "$dot$key"
+            chip.setBackgroundResource(if (isSelected) R.drawable.bg_pill_selected else R.drawable.bg_chip)
+            chip.setTextColor(if (isSelected) Color.WHITE else 0xFFE2E8F0.toInt())
+            chip.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+        }
     }
 
     private fun refreshRunningServiceConfig() {
@@ -206,9 +286,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
                 if (res.ok) etQuickPrompt.setText("")
             }
-            is VoiceCommand.QueryStatus -> {
-                refreshMeshStatus()
-            }
+            is VoiceCommand.QueryStatus -> refreshMeshStatus()
             is VoiceCommand.SendToNode -> {
                 val (label, host) = prefs.resolveHost(cmd.node.key)
                 etQuickPrompt.isEnabled = false
@@ -217,7 +295,7 @@ class MainActivity : AppCompatActivity() {
                     etQuickPrompt.isEnabled = true
                     if (res.ok) {
                         etQuickPrompt.setText("")
-                        Toast.makeText(this@MainActivity, "✓ Enviado a ${res.hostName}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "✓ ${res.hostName}", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(this@MainActivity, res.error, Toast.LENGTH_LONG).show()
                     }
@@ -228,25 +306,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshMeshStatus() {
-        if (prefs.meshToken.isBlank()) {
-            tvMeshStatus.text = "Ingresa el token de malla abajo para ver miguel y miguel2."
+        val token = prefs.meshToken
+        if (token.isBlank()) {
+            tvMeshStatus.text = "Falta token (⚙)"
             return
         }
-        tvMeshStatus.text = "Consultando miguel y miguel2..."
+        tvMeshStatus.text = "Actualizando..."
         lifecycleScope.launch {
-            val s1 = meshClient.fetchStatus(prefs.miguelHost, prefs.meshToken, "miguel")
-            val s2 = meshClient.fetchStatus(prefs.miguel2Host, prefs.meshToken, "miguel2")
-            val line1 = if (s1.ok) {
-                "• miguel: ${s1.runningCount} activas, ${s1.attentionCount} atención"
-            } else {
-                "• miguel: desconectado (${s1.error})"
+            val results = coroutineScope {
+                val m1 = async { meshClient.fetchStatus(prefs.miguelHost, token, "miguel") }
+                val m2 = async { meshClient.fetchStatus(prefs.miguel2Host, token, "miguel2") }
+                val s24 = async { meshClient.fetchStatus(prefs.s24Host, token, "s24") }
+                val a54 = async { meshClient.fetchStatus(prefs.a54Host, token, "a54") }
+                linkedMapOf(
+                    "miguel" to m1.await(),
+                    "miguel2" to m2.await(),
+                    "s24" to s24.await(),
+                    "a54" to a54.await(),
+                )
             }
-            val line2 = if (s2.ok) {
-                "• miguel2: ${s2.runningCount} activas, ${s2.attentionCount} atención"
-            } else {
-                "• miguel2: desconectado (${s2.error})"
+            liveStatuses = results
+            updateNodeChipsUi()
+            tvMeshStatus.text = results.entries.joinToString(" · ") { (k, res) ->
+                if (res.ok) "$k:${res.runningCount}" else "$k:off"
             }
-            tvMeshStatus.text = "$line1\n$line2"
         }
     }
 
@@ -259,16 +342,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePermissionsBanner() {
-        val mic = if (hasMicPermission()) "✓" else "✗"
-        val overlayOk = if (Settings.canDrawOverlays(this)) "✓" else "✗"
-        val notifOk = if (Build.VERSION.SDK_INT < 33 ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        ) "✓" else "✗"
-        val batOk = if (isBatteryUnrestricted()) "✓" else "✗"
+        val missing = mutableListOf<String>()
+        if (!hasMicPermission()) missing.add("Mic")
+        if (!Settings.canDrawOverlays(this)) missing.add("Overlay")
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add("Notif")
+        }
+        if (!isBatteryUnrestricted()) missing.add("Batería")
 
-        tvPermStatus.text =
-            "Micrófono: $mic   ·   Superposición (Gemini overlay): $overlayOk\n" +
-                "Notificaciones: $notifOk   ·   Batería sin límite: $batOk"
+        if (missing.isEmpty()) {
+            cardPerms.visibility = View.GONE
+        } else {
+            cardPerms.visibility = View.VISIBLE
+            tvPermStatus.text = "Faltan: ${missing.joinToString(" · ")}"
+        }
     }
 
     @SuppressLint("BatteryLife")
@@ -298,11 +387,11 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        Toast.makeText(this, "Todos los permisos concedidos ✓", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Listo ✓", Toast.LENGTH_SHORT).show()
     }
 
     private fun requestOverlayPermission() {
-        Toast.makeText(this, "Activa «Mostrar sobre otras apps» para Astro", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Activa superposición para Astro", Toast.LENGTH_LONG).show()
         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
     }
 

@@ -54,6 +54,21 @@ object VoiceCommandRouter {
         RegexOption.IGNORE_CASE,
     )
 
+    private val S24_HINT_REGEX = Regex(
+        """\b(?:en|para)\s+(?:el\s+)?(?:s\s*24|ese\s*24|s24\s*plus|s24\+)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val A54_HINT_REGEX = Regex(
+        """\b(?:en|para)\s+(?:el\s+)?(?:a\s*54|a54)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val LOCAL_HINT_REGEX = Regex(
+        """\b(?:en|para)\s+(?:este\s+(?:celular|telefono|dispositivo)|el\s+(?:celular|telefono)|local|agy(?:\s+local)?)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val MIGUEL2_HINT_REGEX = Regex(
         """\b(?:en|para)\s+(?:el\s+)?(?:miguel\s*2|miguel\s+dos|servidor|server)\b""",
         RegexOption.IGNORE_CASE,
@@ -197,13 +212,18 @@ object VoiceCommandRouter {
     }
 
     private fun extractTargetNode(original: String, norm: String): Pair<TargetNode, String> {
-        if (MIGUEL2_HINT_REGEX.containsMatchIn(norm)) {
-            val cleaned = original.replace(MIGUEL2_HINT_REGEX, " ").replace(Regex("""\s+"""), " ").trim()
-            return TargetNode.MIGUEL2 to cleaned
-        }
-        if (MIGUEL_HINT_REGEX.containsMatchIn(norm)) {
-            val cleaned = original.replace(MIGUEL_HINT_REGEX, " ").replace(Regex("""\s+"""), " ").trim()
-            return TargetNode.MIGUEL to cleaned
+        val rules = listOf(
+            S24_HINT_REGEX to TargetNode.S24,
+            A54_HINT_REGEX to TargetNode.A54,
+            LOCAL_HINT_REGEX to TargetNode.LOCAL,
+            MIGUEL2_HINT_REGEX to TargetNode.MIGUEL2,
+            MIGUEL_HINT_REGEX to TargetNode.MIGUEL,
+        )
+        for ((regex, node) in rules) {
+            if (regex.containsMatchIn(norm)) {
+                val cleaned = original.replace(regex, " ").replace(Regex("""\s+"""), " ").trim()
+                return node to cleaned
+            }
         }
         return TargetNode.DEFAULT to original.trim()
     }

@@ -80,6 +80,30 @@ class VoiceCommandRouterTest {
     }
 
     @Test
+    fun `routes mobile agy targets s24 a54 and local`() {
+        assertEquals(
+            VoiceCommand.QueryStatus(TargetNode.S24),
+            VoiceCommandRouter.route("Astro dime el estado en s24"),
+        )
+        val toA54 = VoiceCommandRouter.route("Astro revisa el repo en a54") as VoiceCommand.SendToNode
+        assertEquals(TargetNode.A54, toA54.node)
+        assertEquals("revisa el repo", toA54.prompt)
+
+        val toLocalCel = VoiceCommandRouter.route("Astro corre un script en este celular") as VoiceCommand.SendToNode
+        assertEquals(TargetNode.LOCAL, toLocalCel.node)
+        assertEquals("corre un script", toLocalCel.prompt)
+
+        val toAgy = VoiceCommandRouter.route("Astro ejecuta git status en agy") as VoiceCommand.SendToNode
+        assertEquals(TargetNode.LOCAL, toAgy.node)
+        assertEquals("ejecuta git status", toAgy.prompt)
+
+        assertEquals(
+            VoiceCommand.OpenApp("Termux", ""),
+            VoiceCommandRouter.route("Astro abre Termux"),
+        )
+    }
+
+    @Test
     fun `rejects filler words and cancel commands`() {
         assertEquals(VoiceCommand.Cancel, VoiceCommandRouter.route("Astro cancelar"))
         assertEquals(VoiceCommand.Cancel, VoiceCommandRouter.route("no no"))

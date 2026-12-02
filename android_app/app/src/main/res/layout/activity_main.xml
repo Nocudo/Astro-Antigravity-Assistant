@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/astro_bg"
@@ -9,328 +10,470 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="16dp">
+        android:padding="18dp">
 
-        <!-- Header -->
+        <!-- Minimal Top Bar -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingBottom="12dp">
+            android:paddingBottom="18dp">
 
             <ImageView
-                android:layout_width="34dp"
-                android:layout_height="34dp"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
                 android:contentDescription="@string/app_name"
                 android:src="@drawable/ic_astro_delta" />
 
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Astro — Antigravity"
-                    android:textColor="@color/astro_text_primary"
-                    android:textSize="20sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvServiceState"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Inicializando..."
-                    android:textColor="@color/astro_cyan"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <Button
-                android:id="@+id/btnTriggerNow"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:background="@drawable/bg_primary_btn"
-                android:paddingLeft="14dp"
-                android:paddingRight="14dp"
-                android:text="Hablar"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <!-- Permissions & Assistant Setup Card -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="14dp">
-
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="PERMISOS PARA ACTIVACIÓN POR VOZ («ASTRO»)"
-                android:textColor="@color/astro_text_secondary"
-                android:textSize="11sp"
+                android:layout_marginStart="10dp"
+                android:text="Astro"
+                android:textColor="@color/astro_text_primary"
+                android:textSize="22sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvServiceState"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Activo"
+                android:textColor="@color/astro_cyan"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnToggleSettings"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:insetLeft="0dp"
+                android:insetTop="0dp"
+                android:insetRight="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingLeft="0dp"
+                android:paddingTop="0dp"
+                android:paddingRight="0dp"
+                android:paddingBottom="0dp"
+                android:text="⚙"
+                android:textColor="#F8FAFC"
+                android:textSize="18sp"
+                app:backgroundTint="#1D2738"
+                app:cornerRadius="21dp"
+                app:strokeColor="#475569"
+                app:strokeWidth="1dp" />
+        </LinearLayout>
+
+        <!-- Primary Hero Speak Action -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnTriggerNow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="54dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:text="Hablar"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="17sp"
+            android:textStyle="bold"
+            app:backgroundTint="#0284C7"
+            app:cornerRadius="27dp"
+            app:strokeColor="#38BDF8"
+            app:strokeWidth="1dp" />
+
+        <!-- Quick Text Command -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etQuickPrompt"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="@drawable/bg_input_field"
+                android:hint="Orden..."
+                android:imeOptions="actionSend"
+                android:inputType="text"
+                android:minHeight="46dp"
+                android:paddingLeft="14dp"
+                android:paddingTop="11dp"
+                android:paddingRight="14dp"
+                android:paddingBottom="11dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
+                android:textSize="14sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSendQuick"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minHeight="46dp"
+                android:paddingLeft="18dp"
+                android:paddingTop="10dp"
+                android:paddingRight="18dp"
+                android:paddingBottom="10dp"
+                android:text="Enviar"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                app:backgroundTint="#0284C7"
+                app:cornerRadius="14dp" />
+        </LinearLayout>
+
+        <!-- Target Node Pills + Refresh -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <HorizontalScrollView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/chipNodeMiguel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill_selected"
+                        android:paddingLeft="14dp"
+                        android:paddingTop="8dp"
+                        android:paddingRight="14dp"
+                        android:paddingBottom="8dp"
+                        android:text="miguel"
+                        android:textColor="#FFFFFF"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/chipNodeMiguel2"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_chip"
+                        android:paddingLeft="14dp"
+                        android:paddingTop="8dp"
+                        android:paddingRight="14dp"
+                        android:paddingBottom="8dp"
+                        android:text="miguel2"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/chipNodeS24"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_chip"
+                        android:paddingLeft="14dp"
+                        android:paddingTop="8dp"
+                        android:paddingRight="14dp"
+                        android:paddingBottom="8dp"
+                        android:text="s24"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/chipNodeA54"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_chip"
+                        android:paddingLeft="14dp"
+                        android:paddingTop="8dp"
+                        android:paddingRight="14dp"
+                        android:paddingBottom="8dp"
+                        android:text="a54"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/chipNodeLocal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_chip"
+                        android:paddingLeft="14dp"
+                        android:paddingTop="8dp"
+                        android:paddingRight="14dp"
+                        android:paddingBottom="8dp"
+                        android:text="local"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </HorizontalScrollView>
+
+            <TextView
+                android:id="@+id/btnRefreshStatus"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_chip"
+                android:gravity="center"
+                android:text="↻"
+                android:textColor="#7DD3FC"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvMeshStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="miguel · miguel2 · s24 · a54"
+            android:textColor="@color/astro_text_secondary"
+            android:textSize="12sp" />
+
+        <!-- Auto-hiding Missing Permissions Bar -->
+        <LinearLayout
+            android:id="@+id/cardPerms"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingLeft="14dp"
+            android:paddingTop="10dp"
+            android:paddingRight="12dp"
+            android:paddingBottom="10dp">
 
             <TextView
                 android:id="@+id/tvPermStatus"
-                android:layout_width="match_parent"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Comprobando permisos..."
-                android:textColor="@color/astro_text_primary"
-                android:textSize="13sp" />
+                android:layout_weight="1"
+                android:text="Faltan permisos"
+                android:textColor="#FBBF24"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
-            <LinearLayout
-                android:layout_width="match_parent"
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnGrantPerms"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/btnGrantPerms"
-                    android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_chip"
-                    android:text="Conceder permisos"
-                    android:textAllCaps="false"
-                    android:textColor="@color/astro_cyan"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btnSetDefaultAssist"
-                    android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_marginStart="8dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_chip"
-                    android:text="Asistente predeterminado"
-                    android:textAllCaps="false"
-                    android:textColor="@color/astro_violet"
-                    android:textSize="12sp" />
-            </LinearLayout>
+                android:layout_marginStart="10dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minHeight="40dp"
+                android:paddingLeft="16dp"
+                android:paddingTop="8dp"
+                android:paddingRight="16dp"
+                android:paddingBottom="8dp"
+                android:text="Activar"
+                android:textAllCaps="false"
+                android:textColor="#F8FAFC"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                app:backgroundTint="#1D2738"
+                app:cornerRadius="12dp"
+                app:strokeColor="#38BDF8"
+                app:strokeWidth="1dp" />
         </LinearLayout>
 
-        <!-- Voice Switches Card -->
+        <!-- Minimal Toggles -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
-            android:padding="14dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="COMPORTAMIENTO"
-                android:textColor="@color/astro_text_secondary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+            android:paddingLeft="14dp"
+            android:paddingTop="6dp"
+            android:paddingRight="14dp"
+            android:paddingBottom="6dp">
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/swWakeEnabled"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Escucha activa siempre («Astro»)"
-                android:textColor="@color/astro_text_primary" />
+                android:minHeight="42dp"
+                android:text="Voz «Astro»"
+                android:textColor="@color/astro_text_primary"
+                android:textSize="14sp" />
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/swOrbEnabled"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Icono flotante (Orbe Astro)"
-                android:textColor="@color/astro_text_primary" />
+                android:minHeight="42dp"
+                android:text="Orbe flotante"
+                android:textColor="@color/astro_text_primary"
+                android:textSize="14sp" />
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/swTtsEnabled"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Respuestas habladas (TTS)"
-                android:textColor="@color/astro_text_primary" />
+                android:minHeight="42dp"
+                android:text="Audio"
+                android:textColor="@color/astro_text_primary"
+                android:textSize="14sp" />
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/swStrictPrefix"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Modo estricto anti-ruido (decir «Oye Astro»)"
-                android:textColor="@color/astro_text_primary" />
+                android:minHeight="42dp"
+                android:text="Exigir «Oye Astro»"
+                android:textColor="@color/astro_text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- Quick Prompt & PC Status Card -->
+        <!-- Collapsible Advanced Settings Drawer (hidden by default) -->
         <LinearLayout
+            android:id="@+id/llSettingsPanel"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="14dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="ANTIGRAVITY EN MALLA (TAILSCALE)"
-                    android:textColor="@color/astro_text_secondary"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btnRefreshStatus"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_chip"
-                    android:paddingLeft="10dp"
-                    android:paddingTop="4dp"
-                    android:paddingRight="10dp"
-                    android:paddingBottom="4dp"
-                    android:text="Actualizar"
-                    android:textColor="@color/astro_cyan"
-                    android:textSize="11sp" />
-            </LinearLayout>
-
-            <RadioGroup
-                android:id="@+id/rgDefaultNode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="horizontal">
-
-                <RadioButton
-                    android:id="@+id/rbMiguel"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="miguel (Laptop)"
-                    android:textColor="@color/astro_text_primary" />
-
-                <RadioButton
-                    android:id="@+id/rbMiguel2"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="miguel2 (Server)"
-                    android:textColor="@color/astro_text_primary" />
-            </RadioGroup>
-
-            <TextView
-                android:id="@+id/tvMeshStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Pulsa Actualizar para consultar miguel y miguel2."
-                android:textColor="@color/astro_text_secondary"
-                android:textSize="12sp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <EditText
-                    android:id="@+id/etQuickPrompt"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_chip"
-                    android:hint="Escribe orden o app (ej: abre YouTube Music)..."
-                    android:inputType="text"
-                    android:paddingLeft="12dp"
-                    android:paddingTop="10dp"
-                    android:paddingRight="12dp"
-                    android:paddingBottom="10dp"
-                    android:textColor="@color/astro_text_primary"
-                    android:textColorHint="@color/astro_text_secondary"
-                    android:textSize="13sp" />
-
-                <Button
-                    android:id="@+id/btnSendQuick"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_primary_btn"
-                    android:text="Enviar"
-                    android:textAllCaps="false"
-                    android:textColor="#FFFFFF" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Mesh Connection Settings -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="14dp"
             android:layout_marginBottom="20dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="14dp"
+            android:visibility="gone">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSetDefaultAssist"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="CONEXIÓN TAILSCALE (MIGUEL / MIGUEL2)"
-                android:textColor="@color/astro_text_secondary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minHeight="44dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
+                android:text="Asistente del sistema"
+                android:textAllCaps="false"
+                android:textColor="#F8FAFC"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                app:backgroundTint="#1D2738"
+                app:cornerRadius="12dp"
+                app:strokeColor="#A78BFA"
+                app:strokeWidth="1dp" />
 
             <EditText
                 android:id="@+id/etMiguelHost"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:hint="miguel IP:puerto (100.101.96.94:5765)"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="miguel (100.101.96.94:5765)"
                 android:inputType="text"
-                android:textColor="@color/astro_text_primary"
-                android:textColorHint="@color/astro_text_secondary"
+                android:padding="10dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
                 android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/etMiguel2Host"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:hint="miguel2 IP:puerto (100.115.156.34:5765)"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="miguel2 (100.115.156.34:5765)"
                 android:inputType="text"
-                android:textColor="@color/astro_text_primary"
-                android:textColorHint="@color/astro_text_secondary"
+                android:padding="10dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etS24Host"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="s24 (100.120.194.17:5765)"
+                android:inputType="text"
+                android:padding="10dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etA54Host"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="a54 (100.75.160.61:5765)"
+                android:inputType="text"
+                android:padding="10dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
                 android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/etMeshToken"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:hint="Token compartido de malla (X-Astro-Token)"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="Token"
                 android:inputType="textPassword"
-                android:textColor="@color/astro_text_primary"
-                android:textColorHint="@color/astro_text_secondary"
+                android:padding="10dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
                 android:textSize="13sp" />
 
-            <Button
+            <TextView
+                android:id="@+id/tvTokenHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text=""
+                android:textColor="@color/astro_emerald"
+                android:textSize="11sp"
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSaveMesh"
                 android:layout_width="match_parent"
-                android:layout_height="38dp"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_chip"
-                android:text="Guardar conexión"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minHeight="44dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
+                android:text="Guardar"
                 android:textAllCaps="false"
-                android:textColor="@color/astro_emerald" />
+                android:textColor="#F8FAFC"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                app:backgroundTint="#1D2738"
+                app:cornerRadius="12dp"
+                app:strokeColor="#34D399"
+                app:strokeWidth="1dp" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

@@ -18,8 +18,8 @@ import com.nocudo.astro.R
 import kotlin.math.abs
 
 /**
- * Manages two global WindowManager overlays (only when SYSTEM_ALERT_WINDOW is granted):
- * 1) Gemini-style bottom overlay sheet that slides up when user calls "Astro" anywhere on screen
+ * Manages global WindowManager overlays (only when SYSTEM_ALERT_WINDOW is granted):
+ * 1) Minimal Gemini-style bottom overlay sheet
  * 2) Optional draggable 56dp floating Astro Orb icon
  */
 class AstroOverlayController(
@@ -36,7 +36,6 @@ class AstroOverlayController(
     private var sheetHeader: TextView? = null
     private var sheetTranscript: TextView? = null
     private var sheetNodeBadge: TextView? = null
-    private var sheetChipSwitch: TextView? = null
     private var sheetWaveform: WaveformView? = null
     private var dismissRunnable: Runnable? = null
 
@@ -49,7 +48,7 @@ class AstroOverlayController(
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
 
-    fun showGeminiSheet(nodeLabel: String, header: String = "Astro escuchando...", promptHint: String? = null) {
+    fun showGeminiSheet(nodeLabel: String, header: String = "Escuchando...", promptHint: String? = null) {
         mainHandler.post {
             if (!canDrawOverlays()) return@post
             cancelAutoDismiss()
@@ -59,7 +58,6 @@ class AstroOverlayController(
                 sheetHeader = view.findViewById(R.id.sheetHeaderLabel)
                 sheetTranscript = view.findViewById(R.id.sheetTranscriptText)
                 sheetNodeBadge = view.findViewById(R.id.sheetNodeBadge)
-                sheetChipSwitch = view.findViewById(R.id.chipSwitchNode)
                 sheetWaveform = view.findViewById(R.id.sheetWaveform)
 
                 view.findViewById<TextView>(R.id.chipCancel).setOnClickListener {
@@ -69,10 +67,9 @@ class AstroOverlayController(
                 view.findViewById<TextView>(R.id.chipStatus).setOnClickListener {
                     onQuickStatus()
                 }
-                sheetChipSwitch?.setOnClickListener {
+                sheetNodeBadge?.setOnClickListener {
                     val next = onSwitchNode()
                     sheetNodeBadge?.text = next
-                    sheetChipSwitch?.text = "PC: $next"
                 }
 
                 val lp = WindowManager.LayoutParams(
@@ -106,8 +103,7 @@ class AstroOverlayController(
 
             sheetHeader?.text = header
             sheetNodeBadge?.text = nodeLabel
-            sheetChipSwitch?.text = "PC: $nodeLabel"
-            sheetTranscript?.text = promptHint ?: "Di «abre YouTube», «pon música» o una tarea para Antigravity..."
+            sheetTranscript?.text = promptHint ?: "Habla..."
             sheetTranscript?.setTextColor(0xFF94A3B8.toInt())
             sheetWaveform?.visibility = View.VISIBLE
             sheetWaveform?.setLevel(0.18f, isActive = true)
@@ -154,7 +150,6 @@ class AstroOverlayController(
             sheetHeader = null
             sheetTranscript = null
             sheetNodeBadge = null
-            sheetChipSwitch = null
             sheetWaveform = null
             try {
                 wm.removeViewImmediate(view)
