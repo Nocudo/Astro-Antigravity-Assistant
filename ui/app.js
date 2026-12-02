@@ -185,19 +185,33 @@
   function scheduleNextPoll() {
     if (state.pollTimeout) clearTimeout(state.pollTimeout);
     const wakeSt = state.wakeStatus && state.wakeStatus.state;
-    const delayMs = wakeSt === "listening" || wakeSt === "processing" ? 120 : 520;
+    const delayMs = wakeSt === "listening" || wakeSt === "processing" ? 100 : wakeSt === "ready" ? 220 : 520;
     state.pollTimeout = setTimeout(async () => {
       await refreshState(false);
       scheduleNextPoll();
     }, delayMs);
   }
 
+  let orbFlashTimer = null;
+  function flashOrbFeedback(tone) {
+    const orb = $("orbShell");
+    if (!orb) return;
+    orb.classList.remove("orb-flash-ok", "orb-flash-warn");
+    orb.classList.add(tone === "ok" ? "orb-flash-ok" : "orb-flash-warn");
+    if (orbFlashTimer) clearTimeout(orbFlashTimer);
+    orbFlashTimer = setTimeout(() => {
+      orb.classList.remove("orb-flash-ok", "orb-flash-warn");
+    }, 1300);
+  }
+
   function renderWakeBanner() {
     const ws = state.wakeStatus || {};
     if (ws.message && ws.message !== state.lastWakeMessage) {
       state.lastWakeMessage = ws.message;
-      const tone = ws.state === "error" || ws.message.startsWith("No ") ? "warn" : "ok";
+      const isWarn = ws.state === "error" || ws.message.startsWith("No ") || ws.message.startsWith("Cancel");
+      const tone = isWarn ? "warn" : "ok";
       showToast(ws.message, tone);
+      if (state.orbMode) flashOrbFeedback(tone);
     } else if (!ws.message) {
       state.lastWakeMessage = "";
     }

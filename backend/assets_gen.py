@@ -23,18 +23,27 @@ def ensure_assets(assets_dir: Path) -> dict[str, Path]:
         "cancel_wav": assets_dir / "cancel_chime.wav",
     }
 
+    chimes_stamp = assets_dir / ".chimes_v2"
+    regen_voice_chimes = not chimes_stamp.exists()
+
     if not paths["icon_png"].exists() or not paths["icon_ico"].exists():
         _generate_icons(paths["icon_png"], paths["icon_ico"])
     if not paths["complete_wav"].exists():
         _generate_complete_chime(paths["complete_wav"])
     if not paths["attention_wav"].exists():
         _generate_attention_chime(paths["attention_wav"])
-    if not paths["wake_wav"].exists():
+    if regen_voice_chimes or not paths["wake_wav"].exists():
         _generate_wake_chime(paths["wake_wav"])
-    if not paths["sent_wav"].exists():
+    if regen_voice_chimes or not paths["sent_wav"].exists():
         _generate_sent_chime(paths["sent_wav"])
-    if not paths["cancel_wav"].exists():
+    if regen_voice_chimes or not paths["cancel_wav"].exists():
         _generate_cancel_chime(paths["cancel_wav"])
+
+    if regen_voice_chimes:
+        try:
+            chimes_stamp.write_text("2", encoding="utf-8")
+        except OSError:
+            pass
 
     return paths
 
@@ -155,7 +164,7 @@ def _generate_wake_chime(path: Path) -> None:
         (0.00, 0.14, 587.33),   # D5
         (0.08, 0.22, 880.00),   # A5
     ]
-    _write_chime(path, notes, gain=0.22)
+    _write_chime(path, notes, gain=0.46)
 
 
 def _generate_sent_chime(path: Path) -> None:
@@ -164,7 +173,7 @@ def _generate_sent_chime(path: Path) -> None:
         (0.00, 0.12, 659.25),   # E5
         (0.07, 0.18, 987.77),   # B5
     ]
-    _write_chime(path, notes, gain=0.20)
+    _write_chime(path, notes, gain=0.40)
 
 
 def _generate_cancel_chime(path: Path) -> None:
@@ -173,4 +182,4 @@ def _generate_cancel_chime(path: Path) -> None:
         (0.00, 0.12, 523.25),   # C5
         (0.08, 0.18, 392.00),   # G4
     ]
-    _write_chime(path, notes, gain=0.18)
+    _write_chime(path, notes, gain=0.34)

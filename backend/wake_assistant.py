@@ -31,6 +31,9 @@ WAKE_DECOY_WORDS = (
     "rastro",
     "maestro",
     "castro",
+    "patrón",
+    "patron",
+    "barato",
     "pasto",
     "gasto",
     "basto",
@@ -452,7 +455,8 @@ class WakeWordAssistant:
         accepted_tokens = {ww, f"{ww}s"}
         for idx, item in enumerate(words):
             word = str(item.get("word") or "").strip().lower()
-            if word not in accepted_tokens:
+            is_atroz = (ww == "astro" and word == "atroz")
+            if word not in accepted_tokens and not is_atroz:
                 continue
             conf = float(item.get("conf") or 0.0)
             dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
@@ -470,7 +474,13 @@ class WakeWordAssistant:
             if require_prefix and not has_prefix:
                 continue
 
-            min_conf = 0.45 if has_prefix else 0.55
+            if is_atroz:
+                # Colombian/rapid "Astro" can decode as "atroz" in 40MB open vocab after beating Stage-1 decoys
+                if has_prefix or peak_rms < max(0.040, noise_floor * 1.8) or conf < 0.50:
+                    continue
+                return True, f"{full_text} (atroz->astro conf={conf:.2f}, band={band_ratio:.2f})"
+
+            min_conf = 0.35 if has_prefix else 0.38
             if conf >= min_conf:
                 return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
             return False, f"low_conf:{full_text}:{conf:.2f}"
@@ -635,6 +645,8 @@ class WakeWordAssistant:
                 continue
 
             LOG.info("Wake confirmed (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
+            wake_voice_rms = peak_recent_rms
+            bg_median = float(np.percentile(ambient_rms, 55)) if len(ambient_rms) >= 5 else noise_floor
             wake_ring.clear()
 
             # ==================== WAKE TRIGGERED -> CAPTURE HANDS-FREE COMMAND ====================
@@ -657,7 +669,17 @@ class WakeWordAssistant:
                 except queue.Empty:
                     break
 
-            speech_thresh = self._cmd_speech_thresh(noise_floor)
+            cmd_start_thresh = max(
+                0.014,
+                min(
+                    max(0.048, wake_voice_rms * 0.42),
+                    max(bg_median * 1.30 + 0.005, noise_floor * 1.45 + 0.005),
+                ),
+            )
+            cmd_keep_thresh = max(
+                cmd_start_thresh,
+                min(max(0.055, wake_voice_rms * 0.38), bg_median * 1.25 + 0.005),
+            )
             cmd_chunks: list[np.ndarray] = []
 
             # Brief 90ms window after chime: discard quiet frames, preserve immediate continuous speech!
@@ -668,7 +690,7 @@ class WakeWordAssistant:
                 except queue.Empty:
                     break
                 post_rms = float(np.sqrt(np.mean(post_chunk.astype(np.float32) ** 2))) / 32768.0
-                if post_rms >= speech_thresh or cmd_chunks:
+                if post_rms >= cmd_start_thresh or cmd_chunks:
                     cmd_chunks.append(post_chunk)
 
             speech_started = len(cmd_chunks) >= 2
@@ -678,11 +700,11 @@ class WakeWordAssistant:
 
             while not self._stop_event.is_set() and not self._paused and self._enabled:
                 cur_t = time.time()
-                if not speech_started and (cur_t - listen_start) > 5.5:
+                if not speech_started and (cur_t - listen_start) > 4.5:
                     break
-                if speech_started and (cur_t - last_voice_ts) > 1.45:
+                if speech_started and (cur_t - last_voice_ts) > 1.15:
                     break
-                if (cur_t - listen_start) > 24.0:
+                if (cur_t - listen_start) > 10.0:
                     break
 
                 try:
@@ -695,7 +717,8 @@ class WakeWordAssistant:
                 with self._lock:
                     self._level = 0.55 * self._level + 0.45 * scaled
 
-                if c_rms >= speech_thresh:
+                active_thresh = cmd_keep_thresh if speech_started else cmd_start_thresh
+                if c_rms >= active_thresh:
                     consecutive_loud += 1
                     last_voice_ts = cur_t
                     if not speech_started and consecutive_loud >= 2:
@@ -708,7 +731,9 @@ class WakeWordAssistant:
             if self._stop_event.is_set() or self._paused or not self._enabled:
                 continue
 
+            capture_dur = time.time() - listen_start
             if not speech_started:
+                LOG.info("Wake capture done: speech=False dur=%.1fs thresh=%.4f -> text=''", capture_dur, cmd_start_thresh)
                 if self._on_play_sound:
                     try:
                         self._on_play_sound("cancel")
@@ -727,6 +752,7 @@ class WakeWordAssistant:
 
             merged_pcm = np.concatenate(cmd_chunks, axis=0).tobytes()
             text = self._transcribe_pcm(merged_pcm, lang)
+            LOG.info("Wake capture done: speech=True dur=%.1fs thresh=%.4f -> text=%r", capture_dur, cmd_keep_thresh, text)
 
             with self._lock:
                 self._last_heard = text

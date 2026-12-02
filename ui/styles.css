@@ -98,15 +98,34 @@ html, body {
 
 /* State: Astro Hands-Free Listening -> Vivid Pulsing Cyan-Violet Halo */
 .orb-shell.orb-listening {
+  background: radial-gradient(circle at 50% 45%, rgba(34, 211, 238, 0.32), #0b111b 78%);
+  border-width: 3px;
   border-color: #22d3ee;
-  box-shadow: inset 0 0 18px rgba(34, 211, 238, 0.45);
-  animation: orb-listen-pulse 0.85s ease-in-out infinite;
+  box-shadow: inset 0 0 22px rgba(34, 211, 238, 0.62);
+  animation: orb-listen-pulse 0.72s ease-in-out infinite;
 }
 
 /* State: Astro Processing Spoken Command */
 .orb-shell.orb-processing {
+  background: radial-gradient(circle at 50% 45%, rgba(167, 139, 250, 0.30), #0b111b 78%);
+  border-width: 3px;
   border-color: #a78bfa;
-  box-shadow: inset 0 0 16px rgba(167, 139, 250, 0.38);
+  box-shadow: inset 0 0 20px rgba(167, 139, 250, 0.54);
+}
+
+/* Transient Confirmation Flashes Directly on Minimized Orb */
+.orb-shell.orb-flash-ok {
+  border-width: 3px;
+  border-color: #34d399;
+  background: radial-gradient(circle at 50% 50%, rgba(52, 211, 153, 0.34), #0b111b 78%);
+  box-shadow: inset 0 0 22px rgba(52, 211, 153, 0.65);
+}
+
+.orb-shell.orb-flash-warn {
+  border-width: 3px;
+  border-color: #fbbf24;
+  background: radial-gradient(circle at 50% 50%, rgba(251, 191, 36, 0.30), #0b111b 78%);
+  box-shadow: inset 0 0 20px rgba(251, 191, 36, 0.55);
 }
 
 @keyframes orb-warn-pulse {
@@ -115,8 +134,8 @@ html, body {
 }
 
 @keyframes orb-listen-pulse {
-  0%, 100% { border-color: #22d3ee; box-shadow: inset 0 0 18px rgba(34, 211, 238, 0.48); }
-  50% { border-color: #a78bfa; box-shadow: inset 0 0 22px rgba(167, 139, 250, 0.52); }
+  0%, 100% { border-color: #22d3ee; box-shadow: inset 0 0 22px rgba(34, 211, 238, 0.65); }
+  50% { border-color: #a78bfa; box-shadow: inset 0 0 26px rgba(167, 139, 250, 0.72); }
 }
 
 .orb-spinner {
