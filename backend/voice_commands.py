@@ -37,6 +37,11 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
     if not norm:
         return {"action": "cancel", "prompt": "", "target_hint": ""}
 
+    # Reject accidental 1-2 word filler noises after a false wake trigger
+    filler_phrases = {"no", "no no", "si", "eh", "ah", "uh", "mmm", "ok", "ya", "aja", "hmm"}
+    if norm in filler_phrases or len(norm) < 2:
+        return {"action": "cancel", "prompt": "", "target_hint": ""}
+
     cancel_phrases = {
         "cancelar",
         "cancela",

@@ -1150,6 +1150,7 @@ def run_self_test() -> int:
     assert parse_voice_command("oye astro cómo vas")["action"] == "status"
     assert parse_voice_command("Astro ver plan")["action"] == "open_plan"
     assert parse_voice_command("Astro cancelar")["action"] == "cancel"
+    assert parse_voice_command("no no")["action"] == "cancel"
     assert parse_voice_command("Astro nuevo chat haz un script")["action"] == "new_chat"
     print("[OK] Astro voice command parser assertions passed")
 

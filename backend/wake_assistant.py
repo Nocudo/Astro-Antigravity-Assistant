@@ -320,6 +320,7 @@ class WakeWordAssistant:
         wake_rec = self._build_wake_recognizer()
         noise_floor = 0.008
         pre_roll: list[np.ndarray] = []
+        partial_wake_hits = 0
 
         while not self._stop_event.is_set() and self._enabled:
             if self._paused:
@@ -349,6 +350,7 @@ class WakeWordAssistant:
                 pre_roll.pop(0)
 
             if now < self._mute_until:
+                partial_wake_hits = 0
                 continue
 
             pcm_bytes = chunk.tobytes()
@@ -357,13 +359,26 @@ class WakeWordAssistant:
                 res = json.loads(wake_rec.Result() or "{}")
                 if self._heard_wake_word(res.get("text", "")):
                     triggered = True
+                partial_wake_hits = 0
             else:
                 partial = json.loads(wake_rec.PartialResult() or "{}")
-                if self._heard_wake_word(partial.get("partial", "")):
-                    triggered = True
+                ptext = partial.get("partial", "")
+                if self._heard_wake_word(ptext):
+                    # Two-word wake phrase ("oye astro", "hey astro") triggers on 1st hit;
+                    # bare "astro" requires 2 consecutive partial frames or clear energy above noise floor
+                    if len(ptext.strip().split()) >= 2:
+                        triggered = True
+                    elif rms >= max(0.010, noise_floor * 1.8):
+                        partial_wake_hits += 1
+                        if partial_wake_hits >= 2:
+                            triggered = True
+                else:
+                    partial_wake_hits = 0
 
             if not triggered or (now - self._last_wake_ts) < 2.2:
                 continue
+
+            partial_wake_hits = 0
 
             # ==================== WAKE TRIGGERED -> CAPTURE HANDS-FREE COMMAND ====================
             self._last_wake_ts = now
