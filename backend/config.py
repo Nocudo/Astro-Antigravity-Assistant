@@ -69,7 +69,7 @@ class ConfigManager:
         needs_save = False
         if self._path.exists():
             try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                raw = json.loads(self._path.read_text(encoding="utf-8-sig"))
                 if isinstance(raw, dict):
                     merged = dict(DEFAULT_CONFIG)
                     merged.update(raw)
