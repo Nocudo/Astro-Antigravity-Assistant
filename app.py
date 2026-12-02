@@ -1,0 +1,1195 @@
+"""Antigravity Desktop Assistant — Ultra-fast Win32 orb & minimalist HUD for Antigravity Desktop."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import hashlib
+import json
+import logging
+import os
+import site
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# Ensure project root and local .venv site-packages (including .pth & pywin32 DLLs) are loaded cleanly
+PROJECT_ROOT = Path(__file__).resolve().parent
+VENV_SITE = PROJECT_ROOT / ".venv" / "Lib" / "site-packages"
+if VENV_SITE.exists():
+    site.addsitedir(str(VENV_SITE))
+    _pywin32_sys32 = VENV_SITE / "pywin32_system32"
+    if _pywin32_sys32.exists():
+        try:
+            os.add_dll_directory(str(_pywin32_sys32))
+        except Exception:
+            pass
+        os.environ["PATH"] = str(_pywin32_sys32) + os.pathsep + os.environ.get("PATH", "")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+APP_USER_MODEL_ID = "Nocudo.AntigravityAssistant.1"
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+except Exception:
+    pass
+
+from PIL import Image
+import psutil
+import pystray
+import webview
+
+from backend.antigravity_bridge import open_conversation_in_antigravity, send_prompt_to_antigravity
+from backend.assets_gen import ensure_assets
+from backend.audio_input import VoiceDictationEngine
+from backend.config import APP_DISPLAY_NAME, ConfigManager, get_config_dir
+from backend.monitor import AntigravityMonitor
+from backend.notifier import AlertNotifier
+from backend.startup import (
+    GlobalHotkeyListener,
+    SingleInstanceGuard,
+    focus_existing_assistant_window,
+    is_startup_enabled,
+    set_startup_enabled,
+)
+from backend.tts import SpeechSynthesizer
+from backend.voice_commands import build_spoken_status, parse_voice_command
+from backend.wake_assistant import WakeWordAssistant, ensure_vosk_model, is_vosk_model_ready
+
+logging.basicConfig(
+    filename=str(get_config_dir() / "assistant.log"),
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    encoding="utf-8",
+)
+LOG = logging.getLogger("antigravity_assistant")
+
+# Logical pixel sizes (pywebview create_window uses logical pixels; Win32 uses physical pixels)
+ORB_LOGICAL = 58
+DEFAULT_W_LOGICAL = 344
+DEFAULT_H_LOGICAL = 480
+
+# Win32 SetWindowPos flags
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+
+
+def _get_physical_work_area() -> tuple[int, int, int, int]:
+    """Return usable primary monitor work area in physical pixels."""
+    user32 = ctypes.windll.user32
+    # Get primary monitor handle (MONITOR_DEFAULTTOPRIMARY = 1)
+    pt = wt.POINT(0, 0)
+    hmon = user32.MonitorFromPoint(pt, 1)
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("rcMonitor", wt.RECT),
+            ("rcWork", wt.RECT),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        r = mi.rcWork
+        if (r.right - r.left) > 300:
+            return r.left, r.top, r.right, r.bottom
+
+    rect = wt.RECT()
+    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0) and (rect.right - rect.left) > 300:
+        return rect.left, rect.top, rect.right, rect.bottom
+    return 0, 0, 1920, 1020
+
+
+def _find_own_main_hwnd() -> int | None:
+    """Locate our own pywebview top-level window HWND via pure Win32."""
+    my_pid = os.getpid()
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _cb(hwnd: int, _lp: int) -> bool:
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == my_pid and user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if APP_DISPLAY_NAME.lower() in buf.value.lower():
+                    found.append(hwnd)
+                    return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return found[0] if found else None
+
+
+def _get_hwnd_scale(hwnd: int | None) -> float:
+    if hwnd:
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(wt.HWND(hwnd))
+            if dpi and dpi >= 72:
+                return float(dpi) / 96.0
+        except Exception:
+            pass
+    return 1.25
+
+
+def _get_hwnd_rect(hwnd: int | None) -> tuple[int, int, int, int] | None:
+    """Return (x, y, width, height) in physical pixels via Win32 GetWindowRect."""
+    if not hwnd:
+        return None
+    rect = wt.RECT()
+    if ctypes.windll.user32.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rect)):
+        return rect.left, rect.top, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top)
+    return None
+
+
+def _apply_win11_rounded_corners(hwnd: int | None) -> None:
+    """Apply crisp Windows 11 DWM rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2)."""
+    if not hwnd:
+        return
+    try:
+        pref = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            wt.HWND(hwnd),
+            wt.DWORD(33),
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+    except Exception:
+        pass
+
+
+_CACHED_HICONS: list[int] = []
+
+
+def _apply_window_icon_and_aumid(hwnd: int | None, ico_path: Path, window_obj: Any = None) -> None:
+    """Set Win32 WM_SETICON, Window Class Icon, WinForms Form.Icon, and Shell IPropertyStore AUMID on HWND."""
+    if not hwnd or not ico_path.exists():
+        return
+    ico_str = str(ico_path.resolve())
+    user32 = ctypes.windll.user32
+
+    # 1. Set WinForms Form.Icon directly if available
+    if window_obj is not None:
+        try:
+            import System.Drawing  # type: ignore
+
+            native_form = getattr(window_obj, "native", None)
+            if native_form is not None:
+                native_form.Icon = System.Drawing.Icon(ico_str)
+        except Exception:
+            pass
+
+    # 2. Load Win32 HICON handles (big 64x64 + small 16x16) and apply via WM_SETICON + SetClassLongPtrW
+    try:
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+        user32.LoadImageW.restype = wt.HANDLE
+        hicon_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, 64, 64, LR_LOADFROMFILE)
+        hicon_sm = user32.LoadImageW(None, ico_str, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if hicon_big:
+            _CACHED_HICONS.append(hicon_big)
+            user32.SendMessageW(wt.HWND(hwnd), WM_SETICON, ICON_BIG, hicon_big)
+            try:
+                user32.SetClassLongPtrW(wt.HWND(hwnd), GCLP_HICON, hicon_big)
+            except Exception:
+                pass
+        if hicon_sm:
+            _CACHED_HICONS.append(hicon_sm)
+            user32.SendMessageW(wt.HWND(hwnd), WM_SETICON, ICON_SMALL, hicon_sm)
+            try:
+                user32.SetClassLongPtrW(wt.HWND(hwnd), GCLP_HICONSM, hicon_sm)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Stamp HWND IPropertyStore with exact AppUserModelID and Relaunch properties so Windows 11 merges Taskbar icons
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+
+        real_pyw = Path(sys.executable).resolve()
+        if real_pyw.name.lower() == "python.exe":
+            sib = real_pyw.with_name("pythonw.exe")
+            if sib.exists():
+                real_pyw = sib
+        app_py = (PROJECT_ROOT / "app.py").resolve()
+        relaunch_cmd = f'"{real_pyw}" "{app_py}"'
+
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        store.SetValue(
+            pscon.PKEY_AppUserModel_ID,
+            propsys.PROPVARIANTType(APP_USER_MODEL_ID, pythoncom.VT_LPWSTR),
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_RelaunchCommand,
+            propsys.PROPVARIANTType(relaunch_cmd, pythoncom.VT_LPWSTR),
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_RelaunchDisplayNameResource,
+            propsys.PROPVARIANTType(APP_DISPLAY_NAME, pythoncom.VT_LPWSTR),
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_RelaunchIconResource,
+            propsys.PROPVARIANTType(f"{ico_str},0", pythoncom.VT_LPWSTR),
+        )
+        store.Commit()
+        del store
+    except Exception as exc:
+        LOG.warning("Failed to set HWND IPropertyStore AUMID: %s", exc)
+
+
+def sync_shortcuts_aumid_and_icon(ico_path: Path) -> None:
+    """Ensure local Antigravity Assistant.lnk points directly to real pythonw.exe with matching AUMID & icon.
+
+    Note: Never modify Windows' internal User Pinned\\TaskBar folder directly, as Explorer caches Taskband
+    binary entries in the registry and in-place edits invalidate the pinned item.
+    """
+    try:
+        import pythoncom
+        import win32com.client
+        from win32com.propsys import propsys, pscon
+        from win32com.shell import shell, shellcon
+
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+
+        real_pyw = Path(sys.executable).resolve()
+        if real_pyw.name.lower() == "python.exe":
+            sib = real_pyw.with_name("pythonw.exe")
+            if sib.exists():
+                real_pyw = sib
+
+        app_py = (PROJECT_ROOT / "app.py").resolve()
+        ico_str = f"{ico_path.resolve()},0"
+        local_lnk = PROJECT_ROOT / "Antigravity Assistant.lnk"
+
+        ws = win32com.client.Dispatch("WScript.Shell")
+        sc = ws.CreateShortcut(str(local_lnk))
+        sc.TargetPath = str(real_pyw)
+        sc.Arguments = f'"{app_py}"'
+        sc.WorkingDirectory = str(PROJECT_ROOT)
+        sc.IconLocation = ico_str
+        sc.WindowStyle = 1
+        sc.Description = "Antigravity Assistant"
+        sc.Save()
+
+        store = propsys.SHGetPropertyStoreFromParsingName(
+            str(local_lnk), None, shellcon.GPS_READWRITE, propsys.IID_IPropertyStore
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_ID,
+            propsys.PROPVARIANTType(APP_USER_MODEL_ID, pythoncom.VT_LPWSTR),
+        )
+        store.Commit()
+        del store
+
+        shell.SHChangeNotify(shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_PATHW, str(local_lnk), None)
+    except Exception as exc:
+        LOG.warning("sync_shortcuts_aumid_and_icon error: %s", exc)
+
+
+def _clamp_physical_rect(x: int | None, y: int | None, w: int, h: int) -> tuple[int, int, int, int]:
+    wl, wt_y, wr, wb = _get_physical_work_area()
+    avail_w = max(240, wr - wl)
+    avail_h = max(160, wb - wt_y)
+    cw = min(max(48, int(w)), avail_w - 8)
+    ch = min(max(48, int(h)), avail_h - 8)
+    if x is None or y is None:
+        cx = wr - cw - 16
+        cy = wt_y + 22
+    else:
+        cx = max(wl + 4, min(int(x), wr - cw - 4))
+        cy = max(wt_y + 4, min(int(y), wb - ch - 4))
+    return cx, cy, cw, ch
+
+
+def _get_own_process_tree_pids() -> set[int]:
+    my_pid = os.getpid()
+    pids = {my_pid}
+    try:
+        me = psutil.Process(my_pid)
+        for ch in me.children(recursive=True):
+            pids.add(ch.pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _compute_snapshot_hash(snap: dict[str, Any]) -> str:
+    parts: list[Any] = [snap.get("summary")]
+    for c in (snap.get("conversations") or [])[:40]:
+        parts.append(
+            (
+                c.get("id"),
+                c.get("state"),
+                c.get("model_phase"),
+                c.get("status_badge"),
+                c.get("step_count"),
+                c.get("activity"),
+                c.get("sub_activity"),
+                c.get("has_plan"),
+                c.get("plan_needs_review"),
+                [(s.get("status"), s.get("title")) for s in (c.get("steps") or [])],
+                [(a.get("id"), a.get("is_running"), a.get("step_count"), a.get("activity")) for a in (c.get("agents") or [])],
+            )
+        )
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
+    return hashlib.md5(raw).hexdigest()
+
+
+class AssistantApp:
+    """Orchestrates the pywebview HUD & Orb using pure Win32 geometry and zero cross-thread CLR calls."""
+
+    def __init__(self) -> None:
+        self.assets = ensure_assets(PROJECT_ROOT / "assets")
+        sync_shortcuts_aumid_and_icon(self.assets["icon_ico"])
+        self.config = ConfigManager()
+        self.monitor = AntigravityMonitor(
+            include_cli=bool(self.config.get("include_cli_conversations", False))
+        )
+        self.notifier = AlertNotifier(self.assets)
+        self.voice = VoiceDictationEngine()
+        # Pre-cache input microphones BEFORE starting CLR/WebView2 so opening Settings is 0ms & crash-free!
+        self._cached_audio_devices: list[dict[str, Any]] = self.voice.list_input_devices()
+        self.tts = SpeechSynthesizer()
+        self.wake = WakeWordAssistant(
+            on_command_text=self._handle_wake_command,
+            on_play_sound=self._play_wake_sound,
+            wake_word=str(self.config.get("wake_word") or "astro"),
+            language=str(self.config.get("voice_language") or "es-CO"),
+            device_index=self.config.get("audio_device_index"),
+        )
+        self.guard = SingleInstanceGuard()
+
+        self.window: webview.Window | None = None
+        self.tray: pystray.Icon | None = None
+        self.hotkey = GlobalHotkeyListener(self.toggle_orb_or_show)
+
+        self._hwnd: int | None = None
+        self._scale: float = 1.25
+        self._lock = threading.Lock()
+        self._mode_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._quitting = False
+        self._visible = True
+        self._ui_loaded = False
+        self._modal_open = False
+        self._orb_mode = bool(self.config.get("orb_mode", False))
+        self._suppress_blur_until: float = 0.0
+        self._last_snapshot_hash: str = ""
+        self._revision: int = 0
+        self._pending_ui_action: dict[str, Any] | None = None
+        self._own_pids: set[int] = {os.getpid()}
+        self._own_pids_refreshed_at: float = 0.0
+
+        # Physical coordinates cache
+        self._panel_rect_phys: tuple[int, int, int, int] | None = None
+        self._orb_pos_phys: tuple[int, int] | None = None
+
+        self._snapshot: dict[str, Any] = {
+            "timestamp": time.time(),
+            "summary": {
+                "running_count": 0,
+                "attention_count": 0,
+                "active_agents": 0,
+                "projects_count": 0,
+                "conversations_count": 0,
+            },
+            "projects": [],
+            "conversations": [],
+            "recent_completions": [],
+        }
+
+    # ==================== BACKGROUND MONITOR LOOP ====================
+    def _monitor_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.monitor.include_cli = bool(self.config.get("include_cli_conversations", False))
+                snap, events = self.monitor.poll()
+                snap_hash = _compute_snapshot_hash(snap)
+
+                with self._lock:
+                    self._snapshot = snap
+                    if snap_hash != self._last_snapshot_hash:
+                        self._revision += 1
+                        self._last_snapshot_hash = snap_hash
+
+                sound_on = bool(self.config.get("sound_enabled", True))
+                toast_on = bool(self.config.get("toast_enabled", True))
+                notify_att = bool(self.config.get("notify_on_attention", True))
+
+                for ev in events:
+                    if ev.get("kind") == "attention" and not notify_att:
+                        continue
+                    self.notifier.notify_event(ev, sound_enabled=sound_on, toast_enabled=toast_on)
+            except Exception as exc:
+                LOG.warning("Monitor poll error: %s", exc)
+
+            interval = max(0.45, float(self.config.get("poll_interval_ms", 600)) / 1000.0)
+            self._stop_event.wait(interval)
+
+    # ==================== FAST AUTO-COLLAPSE TO ORB ON BLUR (< 65ms) ====================
+    def _focus_watch_loop(self) -> None:
+        """Polls Win32 foreground window every 45ms and snaps immediately to floating icon orb on unfocus."""
+        user32 = ctypes.windll.user32
+        blur_since: float | None = None
+
+        while not self._stop_event.is_set():
+            try:
+                now = time.time()
+                if (now - self._own_pids_refreshed_at) > 4.0:
+                    self._own_pids = _get_own_process_tree_pids()
+                    self._own_pids_refreshed_at = now
+
+                should_watch = (
+                    self._ui_loaded
+                    and self._hwnd is not None
+                    and self._visible
+                    and not self._quitting
+                    and not self._orb_mode
+                    and bool(self.config.get("auto_collapse_on_blur", True))
+                    and not self._modal_open
+                    and not self.voice.is_recording
+                    and not self.wake.is_actively_listening
+                    and now >= self._suppress_blur_until
+                )
+
+                if not should_watch:
+                    blur_since = None
+                else:
+                    fg = user32.GetForegroundWindow()
+                    if fg == self._hwnd:
+                        blur_since = None
+                    else:
+                        fg_pid = wt.DWORD()
+                        if fg:
+                            user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+                        if fg and fg_pid.value not in self._own_pids:
+                            if blur_since is None:
+                                blur_since = now
+                            elif (now - blur_since) >= 0.055:
+                                blur_since = None
+                                self.set_orb_mode(True)
+                        else:
+                            blur_since = None
+            except Exception:
+                blur_since = None
+
+            self._stop_event.wait(0.045)
+
+    # ==================== ATOMIC WIN32 ORB <-> PANEL SWITCH ====================
+    def _ensure_hwnd(self) -> int | None:
+        if not self._hwnd:
+            self._hwnd = _find_own_main_hwnd()
+            if self._hwnd:
+                self._scale = _get_hwnd_scale(self._hwnd)
+        return self._hwnd
+
+    def _apply_topmost_win32(self, on_top: bool) -> None:
+        hwnd = self._ensure_hwnd()
+        if not hwnd:
+            return
+        z = HWND_TOPMOST if on_top else HWND_NOTOPMOST
+        ctypes.windll.user32.SetWindowPos(
+            wt.HWND(hwnd),
+            wt.HWND(z),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+
+    def set_orb_mode(self, orb: bool) -> dict[str, Any]:
+        """Instant single-call Win32 SetWindowPos switch between 58x58 Orb and 344x480 Panel."""
+        with self._mode_lock:
+            target_orb = bool(orb)
+            hwnd = self._ensure_hwnd()
+            scale = self._scale
+            orb_px = int(round(ORB_LOGICAL * scale))
+            def_w_px = int(round(DEFAULT_W_LOGICAL * scale))
+            def_h_px = int(round(DEFAULT_H_LOGICAL * scale))
+
+            cur_rect = _get_hwnd_rect(hwnd)
+            if cur_rect:
+                cx, cy, cw, ch = cur_rect
+                if not self._orb_mode and cw > orb_px + 30:
+                    self._panel_rect_phys = (cx, cy, cw, ch)
+                    # Anchor orb at the top-right corner of the panel
+                    self._orb_pos_phys = (cx + cw - orb_px, cy)
+                elif self._orb_mode:
+                    self._orb_pos_phys = (cx, cy)
+
+            self._orb_mode = target_orb
+            cfg = self.config.set("orb_mode", target_orb)
+            on_top = bool(cfg.get("always_on_top", True))
+            z_hwnd = HWND_TOPMOST if on_top else HWND_NOTOPMOST
+
+            if hwnd:
+                if target_orb:
+                    ox, oy = self._orb_pos_phys if self._orb_pos_phys else (None, None)
+                    nx, ny, nw, nh = _clamp_physical_rect(ox, oy, orb_px, orb_px)
+                    self._orb_pos_phys = (nx, ny)
+                    ctypes.windll.user32.SetWindowPos(
+                        wt.HWND(hwnd),
+                        wt.HWND(z_hwnd),
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    )
+                else:
+                    self._suppress_blur_until = time.time() + 0.45
+                    if self._panel_rect_phys:
+                        _, _, pw, ph = self._panel_rect_phys
+                    else:
+                        pw, ph = def_w_px, def_h_px
+                    if self._orb_pos_phys:
+                        ox, oy = self._orb_pos_phys
+                        px, py = ox + orb_px - pw, oy
+                    elif self._panel_rect_phys:
+                        px, py = self._panel_rect_phys[0], self._panel_rect_phys[1]
+                    else:
+                        px, py = None, None
+
+                    nx, ny, nw, nh = _clamp_physical_rect(px, py, pw, ph)
+                    self._panel_rect_phys = (nx, ny, nw, nh)
+                    ctypes.windll.user32.SetWindowPos(
+                        wt.HWND(hwnd),
+                        wt.HWND(z_hwnd),
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_SHOWWINDOW,
+                    )
+                    focus_existing_assistant_window(APP_DISPLAY_NAME)
+                    self._visible = True
+
+            with self._lock:
+                self._revision += 1
+            return {"ok": True, "orb_mode": self._orb_mode, "config": cfg}
+
+    def show_window(self, expand: bool = True) -> None:
+        hwnd = self._ensure_hwnd()
+        if not hwnd:
+            return
+        self._suppress_blur_until = time.time() + 0.5
+        ctypes.windll.user32.ShowWindow(wt.HWND(hwnd), 5)  # SW_SHOW
+        self._visible = True
+        if expand and self._orb_mode:
+            self.set_orb_mode(False)
+        else:
+            self._apply_topmost_win32(bool(self.config.get("always_on_top", True)))
+            focus_existing_assistant_window(APP_DISPLAY_NAME)
+
+    def hide_window(self) -> None:
+        hwnd = self._ensure_hwnd()
+        if not hwnd:
+            return
+        ctypes.windll.user32.ShowWindow(wt.HWND(hwnd), 0)  # SW_HIDE
+        self._visible = False
+
+    def toggle_orb_or_show(self) -> None:
+        if not self._visible:
+            self.show_window(expand=True)
+        elif self._orb_mode:
+            self.set_orb_mode(False)
+        else:
+            self.set_orb_mode(True)
+
+    # ==================== HANDS-FREE WAKE-WORD ROUTING ("ASTRO") ====================
+    def _play_wake_sound(self, kind: str) -> None:
+        if bool(self.config.get("sound_enabled", True)):
+            self.notifier.play_sound(kind)
+
+    def _speak_astro(self, text: str) -> None:
+        if not bool(self.config.get("tts_enabled", True)):
+            return
+        self.wake.mute_for(12.0)
+        self.tts.speak(
+            text,
+            on_start=lambda: self.wake.mute_for(12.0),
+            on_end=lambda: self.wake.mute_for(0.6),
+        )
+
+    def _handle_wake_command(self, raw_text: str) -> None:
+        cmd = parse_voice_command(raw_text, wake_word=str(self.config.get("wake_word") or "astro"))
+        action = cmd["action"]
+        prompt = cmd["prompt"]
+        LOG.info("Astro voice command: raw=%r -> action=%s prompt=%r", raw_text, action, prompt)
+
+        if action == "cancel":
+            self._play_wake_sound("cancel")
+            self.wake.set_transient_message("Cancelado", 2.2)
+            return
+
+        if action == "status":
+            with self._lock:
+                snap = self._snapshot
+            summary_txt = build_spoken_status(snap)
+            self._play_wake_sound("sent")
+            self.wake.set_transient_message(summary_txt, 5.5)
+            self._speak_astro(summary_txt)
+            return
+
+        if action == "open_plan":
+            with self._lock:
+                convs = list((self._snapshot or {}).get("conversations") or [])
+            best = next((c for c in convs if c.get("has_plan")), convs[0] if convs else None)
+            if best:
+                self.show_window(expand=True)
+                with self._lock:
+                    self._pending_ui_action = {"type": "open_plan", "conversation_id": best["id"]}
+                    self._revision += 1
+                self._play_wake_sound("sent")
+                self.wake.set_transient_message(f"Abriendo plan: {best['title'][:36]}", 3.5)
+                self._speak_astro("Abriendo el plan")
+            else:
+                self._play_wake_sound("cancel")
+                self.wake.set_transient_message("No hay ningún plan disponible", 3.0)
+                self._speak_astro("No encontré un plan abierto.")
+            return
+
+        if action == "expand_ui":
+            self._play_wake_sound("sent")
+            self.show_window(expand=True)
+            self.wake.set_transient_message("Astro abierto", 2.2)
+            return
+
+        if action == "collapse_ui":
+            self._play_wake_sound("sent")
+            self.set_orb_mode(True)
+            return
+
+        if action == "focus_antigravity":
+            self._play_wake_sound("sent")
+            res = open_conversation_in_antigravity("")
+            self.wake.set_transient_message(res.get("message") or "Antigravity enfocado", 3.0)
+            return
+
+        if action == "new_chat":
+            if not prompt:
+                self._play_wake_sound("sent")
+                open_conversation_in_antigravity("")
+                self.wake.set_transient_message("Listo para nuevo chat", 3.0)
+                return
+            self._suppress_blur_until = time.time() + 1.4
+            res = send_prompt_to_antigravity(
+                prompt=prompt,
+                new_conversation=True,
+                auto_send=bool(self.config.get("wake_auto_send", True)),
+            )
+            if res.get("ok"):
+                self._play_wake_sound("sent")
+                self.wake.set_transient_message(f"✓ Astro (nuevo chat): {prompt[:46]}", 4.0)
+            else:
+                self._play_wake_sound("cancel")
+                self.wake.set_transient_message(res.get("error") or "Error al enviar", 3.5)
+            return
+
+        # Default: send_prompt
+        self._suppress_blur_until = time.time() + 1.4
+        res = send_prompt_to_antigravity(
+            prompt=prompt,
+            new_conversation=False,
+            auto_send=bool(self.config.get("wake_auto_send", True)),
+        )
+        if res.get("ok"):
+            self._play_wake_sound("sent")
+            self.wake.set_transient_message(f"✓ Astro envió: {prompt[:48]}", 4.0)
+        else:
+            self._play_wake_sound("cancel")
+            self.wake.set_transient_message(res.get("error") or "Error al enviar", 3.5)
+
+    # ==================== SYSTEM TRAY ====================
+    def _start_tray(self) -> None:
+        try:
+            img = Image.open(self.assets["icon_png"])
+        except Exception:
+            img = Image.new("RGBA", (64, 64), (56, 189, 248, 255))
+
+        def _show(_icon: Any, _item: Any) -> None:
+            self.show_window(expand=True)
+
+        def _toggle_orb(_icon: Any, _item: Any) -> None:
+            if not self._visible:
+                self.show_window(expand=False)
+            self.set_orb_mode(not self._orb_mode)
+
+        def _toggle_autoblur(_icon: Any, _item: Any) -> None:
+            nxt = not bool(self.config.get("auto_collapse_on_blur", True))
+            self.config.set("auto_collapse_on_blur", nxt)
+            with self._lock:
+                self._revision += 1
+
+        def _toggle_ontop(_icon: Any, _item: Any) -> None:
+            nxt = not bool(self.config.get("always_on_top", True))
+            self.config.set("always_on_top", nxt)
+            self._apply_topmost_win32(nxt)
+            with self._lock:
+                self._revision += 1
+
+        def _toggle_sound(_icon: Any, _item: Any) -> None:
+            nxt = not bool(self.config.get("sound_enabled", True))
+            self.config.set("sound_enabled", nxt)
+            with self._lock:
+                self._revision += 1
+
+        def _toggle_wake(_icon: Any, _item: Any) -> None:
+            nxt = not bool(self.config.get("wake_word_enabled", True))
+            self.config.set("wake_word_enabled", nxt)
+            if nxt:
+                self.wake.start()
+            else:
+                self.wake.stop()
+            with self._lock:
+                self._revision += 1
+
+        def _toggle_startup(_icon: Any, _item: Any) -> None:
+            set_startup_enabled(not is_startup_enabled(), PROJECT_ROOT)
+            with self._lock:
+                self._revision += 1
+
+        def _open_agy(_icon: Any, _item: Any) -> None:
+            threading.Thread(target=open_conversation_in_antigravity, args=("",), daemon=True).start()
+
+        def _quit(_icon: Any, _item: Any) -> None:
+            self.shutdown()
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Abrir Antigravity Assistant", _show, default=True),
+            pystray.MenuItem(
+                "Modo icono flotante",
+                _toggle_orb,
+                checked=lambda _item: self._orb_mode,
+            ),
+            pystray.MenuItem(
+                "Minimizar a icono al desenfocar",
+                _toggle_autoblur,
+                checked=lambda _item: bool(self.config.get("auto_collapse_on_blur", True)),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Siempre por encima",
+                _toggle_ontop,
+                checked=lambda _item: bool(self.config.get("always_on_top", True)),
+            ),
+            pystray.MenuItem(
+                "Escucha por voz \"Astro\"",
+                _toggle_wake,
+                checked=lambda _item: bool(self.config.get("wake_word_enabled", True)),
+            ),
+            pystray.MenuItem(
+                "Sonido al terminar",
+                _toggle_sound,
+                checked=lambda _item: bool(self.config.get("sound_enabled", True)),
+            ),
+            pystray.MenuItem(
+                "Abrir al iniciar Windows",
+                _toggle_startup,
+                checked=lambda _item: is_startup_enabled(),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Enfocar Antigravity Desktop", _open_agy),
+            pystray.MenuItem("Salir completamente", _quit),
+        )
+
+        self.tray = pystray.Icon("antigravity_assistant", img, APP_DISPLAY_NAME, menu)
+        threading.Thread(target=self.tray.run, name="TrayThread", daemon=True).start()
+
+    # ==================== CLEAN SHUTDOWN ====================
+    def shutdown(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self._stop_event.set()
+        try:
+            self.wake.stop()
+        except Exception:
+            pass
+        try:
+            self.tts.stop()
+        except Exception:
+            pass
+        try:
+            self.voice.cancel()
+        except Exception:
+            pass
+        try:
+            self.hotkey.stop()
+        except Exception:
+            pass
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.guard.release()
+        os._exit(0)
+
+    # ==================== JS <-> PYTHON BRIDGE API ====================
+    def build_js_api(self) -> Any:
+        app = self
+
+        class JsApi:
+            def get_state(self) -> dict[str, Any]:
+                with app._lock:
+                    snap = app._snapshot
+                    rev = app._revision
+                    pending_action = app._pending_ui_action
+                    app._pending_ui_action = None
+                cfg = app.config.all()
+                cfg["orb_mode"] = app._orb_mode
+                return {
+                    "revision": rev,
+                    "orb_mode": app._orb_mode,
+                    "snapshot": snap,
+                    "config": cfg,
+                    "startup_enabled": is_startup_enabled(),
+                    "audio_devices": app._cached_audio_devices,
+                    "wake_status": app.wake.get_status(),
+                    "pending_ui_action": pending_action,
+                }
+
+            def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+                patch = patch or {}
+                cfg = app.config.update(patch)
+                if "always_on_top" in patch:
+                    app._apply_topmost_win32(bool(cfg.get("always_on_top", True)))
+                if "wake_word_enabled" in patch:
+                    if bool(cfg.get("wake_word_enabled", True)):
+                        app.wake.start()
+                    else:
+                        app.wake.stop()
+                if "audio_device_index" in patch:
+                    app.wake.set_device_index(cfg.get("audio_device_index"))
+                if "voice_language" in patch:
+                    app.wake.set_language(str(cfg.get("voice_language") or "es-CO"))
+                with app._lock:
+                    app._revision += 1
+                cfg["orb_mode"] = app._orb_mode
+                return {"ok": True, "config": cfg}
+
+            def set_orb_mode(self, orb: bool) -> dict[str, Any]:
+                return app.set_orb_mode(bool(orb))
+
+            def set_modal_open(self, is_open: bool) -> dict[str, Any]:
+                app._modal_open = bool(is_open)
+                if not is_open:
+                    app._suppress_blur_until = time.time() + 0.35
+                return {"ok": True}
+
+            def suppress_blur(self, seconds: float = 1.2) -> dict[str, Any]:
+                app._suppress_blur_until = max(app._suppress_blur_until, time.time() + float(seconds))
+                return {"ok": True}
+
+            def get_window_pos(self) -> dict[str, int]:
+                rect = _get_hwnd_rect(app._ensure_hwnd())
+                if not rect:
+                    return {"x": 0, "y": 0}
+                return {"x": rect[0], "y": rect[1]}
+
+            def move_window(self, x: int, y: int) -> dict[str, Any]:
+                hwnd = app._ensure_hwnd()
+                rect = _get_hwnd_rect(hwnd)
+                if not hwnd or not rect:
+                    return {"ok": False}
+                _, _, cw, ch = rect
+                nx, ny, _, _ = _clamp_physical_rect(int(x), int(y), cw, ch)
+                on_top = bool(app.config.get("always_on_top", True))
+                z_hwnd = HWND_TOPMOST if on_top else HWND_NOTOPMOST
+                ctypes.windll.user32.SetWindowPos(
+                    wt.HWND(hwnd),
+                    wt.HWND(z_hwnd),
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_SHOWWINDOW | (SWP_NOACTIVATE if app._orb_mode else 0),
+                )
+                if app._orb_mode:
+                    app._orb_pos_phys = (nx, ny)
+                else:
+                    app._panel_rect_phys = (nx, ny, cw, ch)
+                return {"ok": True, "x": nx, "y": ny}
+
+            def set_startup(self, enabled: bool) -> dict[str, Any]:
+                ok, msg = set_startup_enabled(bool(enabled), PROJECT_ROOT)
+                return {"ok": ok, "enabled": is_startup_enabled(), "message": msg}
+
+            def read_artifact(self, path_str: str) -> dict[str, Any]:
+                return app.monitor.read_artifact(path_str)
+
+            def open_path(self, path_str: str, reveal_in_explorer: bool = False) -> dict[str, Any]:
+                p = Path(path_str)
+                if not p.exists():
+                    return {"ok": False, "error": "Ruta no encontrada"}
+                try:
+                    if reveal_in_explorer and p.is_file():
+                        subprocess.Popen(["explorer", "/select,", str(p)], close_fds=True)
+                    else:
+                        os.startfile(str(p))
+                    return {"ok": True}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+
+            def open_conversation(self, title: str = "") -> dict[str, Any]:
+                return open_conversation_in_antigravity(title)
+
+            def send_prompt(
+                self,
+                prompt: str,
+                target_title: str = "",
+                new_conversation: bool = False,
+                auto_send: bool = True,
+            ) -> dict[str, Any]:
+                app._suppress_blur_until = time.time() + 1.2
+                return send_prompt_to_antigravity(
+                    prompt=prompt,
+                    target_title=target_title,
+                    new_conversation=bool(new_conversation),
+                    auto_send=bool(auto_send),
+                )
+
+            def start_voice(self) -> dict[str, Any]:
+                app._suppress_blur_until = time.time() + 1.5
+                app.wake.pause()
+                dev = app.config.get("audio_device_index")
+                res = app.voice.start(device_index=dev)
+                if not res.get("ok"):
+                    app.wake.resume()
+                return res
+
+            def get_voice_level(self) -> float:
+                return float(app.voice.current_level)
+
+            def cancel_voice(self) -> dict[str, Any]:
+                res = app.voice.cancel()
+                app.wake.resume()
+                return res
+
+            def stop_voice(self) -> dict[str, Any]:
+                app._suppress_blur_until = time.time() + 1.5
+                lang = str(app.config.get("voice_language") or "es-CO")
+                res = app.voice.stop_and_transcribe(language=lang)
+                app.wake.resume()
+                return res
+
+            def test_alert(self) -> dict[str, Any]:
+                app.notifier.notify_event(
+                    {
+                        "kind": "completed",
+                        "title": "Prueba de Antigravity Assistant",
+                        "project_name": "Sistema",
+                        "summary": "Sonido y notificación de Windows funcionando correctamente.",
+                    },
+                    sound_enabled=bool(app.config.get("sound_enabled", True)),
+                    toast_enabled=bool(app.config.get("toast_enabled", True)),
+                )
+                return {"ok": True}
+
+            def quit_app(self) -> dict[str, Any]:
+                threading.Thread(target=app.shutdown, daemon=True).start()
+                return {"ok": True}
+
+        return JsApi()
+
+    # ==================== START APPLICATION ====================
+    def run(self) -> int:
+        if not self.guard.acquire():
+            focus_existing_assistant_window(APP_DISPLAY_NAME)
+            return 0
+
+        threading.Thread(target=self._monitor_loop, name="MonitorLoop", daemon=True).start()
+        threading.Thread(target=self._focus_watch_loop, name="FocusWatchLoop", daemon=True).start()
+        self.hotkey.start()
+        self._start_tray()
+        if bool(self.config.get("wake_word_enabled", True)):
+            self.wake.start()
+
+        cfg = self.config.all()
+        self._orb_mode = False
+        self.config.set("orb_mode", False)
+
+        self._suppress_blur_until = time.time() + 1.6
+        ui_index = (PROJECT_ROOT / "ui" / "index.html").resolve()
+        LOG.info("Starting Antigravity Assistant UI (%dx%d)", DEFAULT_W_LOGICAL, DEFAULT_H_LOGICAL)
+
+        self.window = webview.create_window(
+            title=APP_DISPLAY_NAME,
+            url=str(ui_index),
+            js_api=self.build_js_api(),
+            width=DEFAULT_W_LOGICAL,
+            height=DEFAULT_H_LOGICAL,
+            min_size=(48, 48),
+            resizable=True,
+            frameless=True,
+            easy_drag=False,
+            shadow=True,
+            on_top=bool(cfg.get("always_on_top", True)),
+            background_color="#0A0E14",
+            text_select=True,
+        )
+
+        def _on_shown() -> None:
+            LOG.info("Window shown event fired")
+            try:
+                hwnd = self._ensure_hwnd()
+                _apply_win11_rounded_corners(hwnd)
+                _apply_window_icon_and_aumid(hwnd, self.assets["icon_ico"], self.window)
+                if hwnd:
+                    scale = self._scale
+                    pw = int(round(DEFAULT_W_LOGICAL * scale))
+                    ph = int(round(DEFAULT_H_LOGICAL * scale))
+                    nx, ny, nw, nh = _clamp_physical_rect(None, None, pw, ph)
+                    self._panel_rect_phys = (nx, ny, nw, nh)
+                    orb_px = int(round(ORB_LOGICAL * scale))
+                    self._orb_pos_phys = (nx + nw - orb_px, ny)
+                    z = HWND_TOPMOST if bool(self.config.get("always_on_top", True)) else HWND_NOTOPMOST
+                    ctypes.windll.user32.SetWindowPos(
+                        wt.HWND(hwnd),
+                        wt.HWND(z),
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_SHOWWINDOW,
+                    )
+                    focus_existing_assistant_window(APP_DISPLAY_NAME)
+            except Exception as exc:
+                LOG.warning("on_shown setup error: %s", exc)
+
+        def _on_loaded() -> None:
+            LOG.info("Window loaded event fired")
+            self._ui_loaded = True
+            self._own_pids = _get_own_process_tree_pids()
+
+        def _on_closed() -> None:
+            if not self._quitting:
+                self.shutdown()
+
+        self.window.events.shown += _on_shown
+        self.window.events.loaded += _on_loaded
+        self.window.events.closed += _on_closed
+
+        try:
+            webview.start(
+                gui="edgechromium",
+                http_server=True,
+                debug=False,
+                icon=str(self.assets["icon_ico"]),
+            )
+        except Exception as exc:
+            LOG.exception("Fatal error starting pywebview: %s", exc)
+            raise
+        self.shutdown()
+        return 0
+
+
+def run_self_test() -> int:
+    print("=== Antigravity Assistant Self-Test ===")
+    assets = ensure_assets(PROJECT_ROOT / "assets")
+    assert all(p.exists() for p in assets.values()), f"Missing assets: {assets}"
+    print("[OK] Assets:", {k: p.name for k, p in assets.items()})
+
+    for rel in ("ui/index.html", "ui/styles.css", "ui/app.js"):
+        fp = PROJECT_ROOT / rel
+        assert fp.exists() and fp.stat().st_size > 200, f"Missing UI file: {rel}"
+    print("[OK] UI files present")
+
+    mon = AntigravityMonitor(include_cli=False)
+    snap, _ = mon.poll()
+    assert snap["summary"]["projects_count"] >= 1
+    assert len(snap["conversations"]) >= 1
+    h1 = _compute_snapshot_hash(snap)
+    snap_mod = json.loads(json.dumps(snap))
+    if snap_mod["conversations"]:
+        snap_mod["conversations"][0]["steps"] = [{"title": "Paso test", "status": "in_progress"}]
+    h2 = _compute_snapshot_hash(snap_mod)
+    assert h1 != h2, "Snapshot hash must change on individual task status update!"
+    print(f"[OK] Monitor polled {snap['summary']['projects_count']} projects, {snap['summary']['conversations_count']} convs ({snap['summary']['running_count']} running) | hash sensitivity OK")
+
+    ve = VoiceDictationEngine()
+    devs = ve.list_input_devices()
+    print(f"[OK] Microphones pre-cached ({len(devs)}): {[d['name'] for d in devs]}")
+
+    # Verify Astro voice commands & TTS & Vosk model
+    assert parse_voice_command("Astro revisa los logs")["action"] == "send_prompt"
+    assert parse_voice_command("oye astro cómo vas")["action"] == "status"
+    assert parse_voice_command("Astro ver plan")["action"] == "open_plan"
+    assert parse_voice_command("Astro cancelar")["action"] == "cancel"
+    assert parse_voice_command("Astro nuevo chat haz un script")["action"] == "new_chat"
+    print("[OK] Astro voice command parser assertions passed")
+
+    tts = SpeechSynthesizer()
+    tts.stop()
+    print("[OK] SpeechSynthesizer initialized cleanly")
+
+    model_dir = ensure_vosk_model()
+    assert is_vosk_model_ready(model_dir), f"Vosk model not ready at {model_dir}"
+    print(f"[OK] Vosk offline model ready: {model_dir.name}")
+
+    print(f"[OK] Windows startup enabled: {is_startup_enabled()}")
+    print("=== ALL SELF-TESTS PASSED ===")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=APP_DISPLAY_NAME)
+    parser.add_argument("--enable-startup", action="store_true", help="Activar inicio automático con Windows")
+    parser.add_argument("--disable-startup", action="store_true", help="Quitar del inicio automático de Windows")
+    parser.add_argument("--status-startup", action="store_true", help="Consultar si inicia con Windows")
+    parser.add_argument("--self-test", action="store_true", help="Ejecutar pruebas automáticas sin ventana")
+    args = parser.parse_args()
+
+    if args.enable_startup:
+        ok, msg = set_startup_enabled(True, PROJECT_ROOT)
+        print(msg)
+        return 0 if ok else 1
+    if args.disable_startup:
+        ok, msg = set_startup_enabled(False, PROJECT_ROOT)
+        print(msg)
+        return 0 if ok else 1
+    if args.status_startup:
+        print("ENABLED" if is_startup_enabled() else "DISABLED")
+        return 0
+    if args.self_test:
+        return run_self_test()
+
+    return AssistantApp().run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

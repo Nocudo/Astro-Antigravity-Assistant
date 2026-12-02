@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Assistant</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- ==================== FLOATING ICON ORB (58x58) ==================== -->
+  <div id="orbShell" class="orb-shell orb-done hidden" role="button" tabindex="0" title="Antigravity Assistant · Clic para abrir · Arrastra para mover" aria-label="Abrir Antigravity Assistant">
+    <!-- Animated Loading Spinner Ring (visible while active/running) -->
+    <svg class="orb-spinner" viewBox="0 0 54 54" aria-hidden="true">
+      <circle cx="27" cy="27" r="24" fill="none" stroke="rgba(56,189,248,0.16)" stroke-width="3" />
+      <circle cx="27" cy="27" r="24" fill="none" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="46 110" />
+    </svg>
+
+    <!-- Center Antigravity Icon -->
+    <div class="orb-glyph" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <path id="orbDeltaPath" d="M12 3L21 20H16.8L12 10.6L7.2 20H3L12 3Z" fill="#38BDF8"/>
+        <circle id="orbCoreDot" cx="12" cy="17.5" r="2.4" fill="#34D399"/>
+      </svg>
+    </div>
+
+    <!-- Corner Micro Badge -->
+    <span id="orbBadge" class="orb-badge done">✓</span>
+  </div>
+
+  <!-- ==================== MINIMALIST EXPANDED HUD ==================== -->
+  <div id="fullShell" class="app-shell">
+    <!-- Slim Header -->
+    <header class="titlebar">
+      <div class="brand-drag pywebview-drag-region" title="Arrastra para mover">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+            <path d="M12 3L21 20H16.8L12 10.6L7.2 20H3L12 3Z" fill="#38BDF8"/>
+            <circle cx="12" cy="17.5" r="2.3" fill="#34D399"/>
+          </svg>
+        </div>
+        <span id="globalPill" class="global-pill" aria-live="polite">
+          <span id="globalDot" class="status-dot"></span>
+          <span id="globalText">...</span>
+        </span>
+      </div>
+
+      <div class="window-actions">
+        <button id="wakeBtn" class="icon-btn active" title="Escucha activa «Astro» (di «Astro» para hablar)" aria-label="Alternar escucha por voz Astro">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
+        </button>
+        <button id="lockOpenBtn" class="icon-btn" title="Auto-minimizar a icono al desenfocar · Clic para fijar abierto" aria-label="Fijar abierto">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" x2="12" y1="17" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>
+        </button>
+        <button id="soundBtn" class="icon-btn active" title="Sonido al terminar" aria-label="Alternar sonido">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        </button>
+        <button id="focusAgyBtn" class="icon-btn" title="Enfocar Antigravity Desktop" aria-label="Enfocar Antigravity">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
+        </button>
+        <button id="settingsBtn" class="icon-btn" title="Configuración, inicio con Windows y salir" aria-label="Configuración">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
+        <button id="toOrbBtn" class="icon-btn" title="Minimizar a icono flotante (Esc)" aria-label="Minimizar a icono">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 1-Line Compact Filter Bar -->
+    <section class="toolbar">
+      <div class="filter-strip">
+        <select id="projectSelect" class="select-control" aria-label="Proyecto">
+          <option value="all">Proyectos</option>
+        </select>
+
+        <div class="segmented" role="tablist">
+          <button class="seg-btn" data-filter="active" role="tab" title="Solo activas">
+            ●<span id="countActive" class="seg-count">0</span>
+          </button>
+          <button class="seg-btn active" data-filter="recent" role="tab" title="Recientes">Rec.</button>
+          <button class="seg-btn" data-filter="all" role="tab" title="Todas">Todo</button>
+        </div>
+
+        <button id="searchToggleBtn" class="icon-btn" title="Buscar" aria-label="Buscar">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" x2="16.65" y1="21" y2="16.65"/></svg>
+        </button>
+      </div>
+
+      <input id="searchInput" class="search-input selectable hidden" type="search" placeholder="Filtrar..." aria-label="Buscar" />
+    </section>
+
+    <!-- Live Feed -->
+    <main id="feed" class="feed" aria-live="polite">
+      <div class="empty-state">Conectando...</div>
+    </main>
+
+    <!-- Ultra-Slim Quick Prompt + Audio Dock -->
+    <footer class="prompt-dock">
+      <div class="dock-top">
+        <select id="promptTargetSelect" class="target-select" aria-label="Destino del prompt">
+          <option value="__current__">Chat actual (Antigravity)</option>
+          <option value="__new__">+ Nuevo chat</option>
+        </select>
+        <button id="autoSendBtn" class="icon-btn active" title="Auto-enviar (Enter automático activo)" aria-label="Alternar auto-enviar">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>
+        </button>
+      </div>
+
+      <!-- Voice Visualizer -->
+      <div id="voiceBanner" class="voice-banner hidden" role="status">
+        <div class="voice-left">
+          <span id="recDot" class="rec-dot"></span>
+          <div id="waveform" class="waveform"></div>
+          <span id="voiceStatusLabel" class="voice-label">00:00</span>
+        </div>
+        <div class="voice-actions">
+          <button id="cancelVoiceBtn" class="mini-btn" type="button" title="Cancelar">✕</button>
+          <button id="stopVoiceBtn" class="mini-btn primary" type="button" title="Detener y transcribir">✓</button>
+        </div>
+      </div>
+
+      <div class="prompt-row">
+        <textarea id="promptInput" class="prompt-textarea selectable" rows="1" placeholder="Di «Astro» o escribe un prompt..." aria-label="Prompt rápido"></textarea>
+        <button id="micBtn" class="dock-btn mic-btn" type="button" title="Dictar por voz (Alt+M)" aria-label="Dictar por voz">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+        </button>
+        <button id="sendPromptBtn" class="dock-btn send-btn" type="button" title="Enviar a Antigravity (Enter)" aria-label="Enviar">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="11" y1="2" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        </button>
+      </div>
+
+      <div id="toastInline" class="toast-inline hidden"></div>
+    </footer>
+  </div>
+
+  <!-- ==================== PLAN VIEWER MODAL ==================== -->
+  <div id="planOverlay" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div id="planModalTitle" class="modal-title">Plan</div>
+        <button id="closePlanBtn" class="icon-btn" title="Cerrar (Esc)" aria-label="Cerrar">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" x2="6" y1="6" y2="18"/><line x1="6" x2="18" y1="6" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="planArtifactTabs" class="artifact-tabs hidden"></div>
+      <div id="planModalBody" class="modal-body">
+        <div id="planSummaryBox" class="plan-summary-box hidden"></div>
+        <div id="planHtmlContent" class="md-content"></div>
+      </div>
+      <div class="modal-footer">
+        <div style="display:flex; gap:4px;">
+          <button id="planOpenFileBtn" class="btn" type="button" title="Abrir archivo">Archivo</button>
+          <button id="planOpenFolderBtn" class="btn" type="button" title="Ver carpeta">Carpeta</button>
+        </div>
+        <button id="planOpenAgyBtn" class="btn primary" type="button">Ir a Antigravity</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SETTINGS MODAL ==================== -->
+  <div id="settingsOverlay" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title">Configuración</div>
+        <button id="closeSettingsBtn" class="icon-btn" title="Cerrar (Esc)" aria-label="Cerrar">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" x2="6" y1="6" y2="18"/><line x1="6" x2="18" y1="6" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="settings-group">
+          <h3>Ventana e Inicio</h3>
+          <div class="setting-row">
+            <span class="setting-label">Abrir al iniciar Windows</span>
+            <label class="switch"><input id="setStartup" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Minimizar a icono al desenfocar</span>
+            <label class="switch"><input id="setAutoBlur" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Siempre por encima</span>
+            <label class="switch"><input id="setAlwaysOnTop" type="checkbox" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3>Alertas</h3>
+          <div class="setting-row">
+            <span class="setting-label">Notificación de Windows</span>
+            <label class="switch"><input id="setToast" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Sonido al terminar</span>
+            <label class="switch"><input id="setSound" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Probar alerta</span>
+            <button id="testAlertBtn" class="btn" type="button">Probar</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3>Voz y Audio (Astro)</h3>
+          <div class="setting-row">
+            <span class="setting-label">Escucha activa por voz («Astro»)</span>
+            <label class="switch"><input id="setWakeEnabled" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Respuestas habladas (voz)</span>
+            <label class="switch"><input id="setTtsEnabled" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Enviar automáticamente tras dictar</span>
+            <label class="switch"><input id="setAutoVoiceSend" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-field">
+            <label class="setting-label" for="setVoiceLang">Idioma</label>
+            <select id="setVoiceLang">
+              <option value="es-CO">Español (Colombia)</option>
+              <option value="es-ES">Español (España)</option>
+              <option value="es-MX">Español (México)</option>
+              <option value="en-US">English (US)</option>
+            </select>
+          </div>
+          <div class="setting-field">
+            <label class="setting-label" for="setMicDevice">Micrófono</label>
+            <select id="setMicDevice">
+              <option value="">Predeterminado</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="settingsQuitBtn" class="btn danger" type="button">Salir</button>
+        <button id="settingsDoneBtn" class="btn primary" type="button">Listo</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

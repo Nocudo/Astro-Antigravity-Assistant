@@ -1,0 +1,477 @@
+"""Offline always-on wake-word ('Astro') + adaptive VAD hands-free command engine."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import sounddevice as sd
+import speech_recognition as sr
+import vosk
+
+from backend.config import get_config_dir
+
+VOSK_MODEL_NAME = "vosk-model-small-es-0.42"
+VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip"
+
+
+def get_vosk_model_dir() -> Path:
+    return get_config_dir() / "models" / VOSK_MODEL_NAME
+
+
+def is_vosk_model_ready(model_dir: Path | None = None) -> bool:
+    target = model_dir or get_vosk_model_dir()
+    return target.is_dir() and (target / "conf").exists() and (target / "am").exists()
+
+
+def ensure_vosk_model(
+    on_status: Callable[[str], None] | None = None,
+) -> Path:
+    """Ensure the compact offline Spanish Vosk model exists locally; download atomically if absent."""
+    target_dir = get_vosk_model_dir()
+    if is_vosk_model_ready(target_dir):
+        return target_dir
+
+    models_root = target_dir.parent
+    models_root.mkdir(parents=True, exist_ok=True)
+    zip_part = models_root / f"{VOSK_MODEL_NAME}.zip.part"
+    extract_tmp = models_root / f".tmp_{VOSK_MODEL_NAME}"
+
+    if on_status:
+        on_status("Descargando modelo de voz offline (~40 MB)...")
+
+    req = urllib.request.Request(
+        VOSK_MODEL_URL,
+        headers={"User-Agent": "AntigravityAssistant/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp, zip_part.open("wb") as out_f:
+        shutil.copyfileobj(resp, out_f, length=65536)
+
+    if extract_tmp.exists():
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+    extract_tmp.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_part, "r") as zf:
+        zf.extractall(extract_tmp)
+
+    extracted_subdir = extract_tmp / VOSK_MODEL_NAME
+    if not extracted_subdir.exists():
+        # Handle archive root variations cleanly
+        subdirs = [d for d in extract_tmp.iterdir() if d.is_dir()]
+        if not subdirs:
+            raise RuntimeError("El archivo descargado de Vosk no contiene un modelo válido.")
+        extracted_subdir = subdirs[0]
+
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    os.replace(extracted_subdir, target_dir)
+
+    shutil.rmtree(extract_tmp, ignore_errors=True)
+    try:
+        zip_part.unlink()
+    except OSError:
+        pass
+
+    return target_dir
+
+
+class WakeWordAssistant:
+    """Listens passively for 'Astro' offline via Vosk, then captures the full command with pre-roll + VAD."""
+
+    SAMPLE_RATE = 16000
+    CHANNELS = 1
+    BLOCKSIZE = 1600  # 100ms frames at 16 kHz
+
+    def __init__(
+        self,
+        on_command_text: Callable[[str], None],
+        on_play_sound: Callable[[str], None] | None = None,
+        wake_word: str = "astro",
+        language: str = "es-CO",
+        device_index: int | None = None,
+    ) -> None:
+        self._on_command_text = on_command_text
+        self._on_play_sound = on_play_sound
+        self._wake_word = (wake_word or "astro").strip().lower()
+        self._language = language or "es-CO"
+        self._device_index = device_index
+
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._paused = False
+        self._stop_event = threading.Event()
+        self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=80)
+        self._stream: sd.InputStream | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._model: vosk.Model | None = None
+        self._recognizer = sr.Recognizer()
+
+        self._state = "disabled"  # disabled | loading_model | ready | listening | processing | error
+        self._level: float = 0.0
+        self._message: str = ""
+        self._message_until: float = 0.0
+        self._last_heard: str = ""
+        self._mute_until: float = 0.0
+        self._last_wake_ts: float = 0.0
+
+    @property
+    def is_actively_listening(self) -> bool:
+        with self._lock:
+            return self._state in ("listening", "processing")
+
+    def set_language(self, language: str) -> None:
+        with self._lock:
+            self._language = language or "es-CO"
+
+    def set_device_index(self, device_index: int | None) -> None:
+        changed = False
+        with self._lock:
+            if self._device_index != device_index:
+                self._device_index = device_index
+                changed = True
+        if changed and self._enabled and not self._paused:
+            self.restart(device_index)
+
+    def mute_for(self, seconds: float) -> None:
+        with self._lock:
+            self._mute_until = max(self._mute_until, time.time() + max(0.0, float(seconds)))
+
+    def set_transient_message(self, msg: str, duration: float = 3.5) -> None:
+        with self._lock:
+            self._message = msg
+            self._message_until = time.time() + duration
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            msg = self._message if now < self._message_until else ""
+            return {
+                "state": self._state,
+                "level": round(float(self._level), 3),
+                "message": msg,
+                "last_heard": self._last_heard,
+                "wake_word": self._wake_word.capitalize(),
+                "model_ready": is_vosk_model_ready(),
+            }
+
+    def start(self) -> None:
+        with self._lock:
+            if self._enabled:
+                return
+            self._enabled = True
+            self._paused = False
+            self._stop_event.clear()
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                self._worker_thread = threading.Thread(
+                    target=self._run_loop,
+                    name="AstroWakeEngine",
+                    daemon=True,
+                )
+                self._worker_thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._enabled = False
+            self._paused = False
+            self._stop_event.set()
+            self._state = "disabled"
+            self._level = 0.0
+        self._close_stream()
+        # Drain queue so worker exits promptly
+        while not self._audio_queue.empty():
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def pause(self) -> None:
+        """Close the passive InputStream temporarily so manual mic recording gets exclusive access."""
+        with self._lock:
+            self._paused = True
+            if self._enabled:
+                self._state = "disabled"
+            self._level = 0.0
+        self._close_stream()
+
+    def resume(self) -> None:
+        """Reopen passive wake-word listening after manual mic recording finishes."""
+        with self._lock:
+            self._paused = False
+            if self._enabled:
+                self._mute_until = max(self._mute_until, time.time() + 0.5)
+
+    def restart(self, device_index: int | None = None) -> None:
+        with self._lock:
+            self._device_index = device_index
+        self._close_stream()
+
+    def _open_stream(self) -> bool:
+        with self._lock:
+            dev = self._device_index
+
+        def _cb(indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+            if self._stop_event.is_set() or self._paused or not self._enabled:
+                return
+            try:
+                self._audio_queue.put_nowait(indata.copy())
+            except queue.Full:
+                try:
+                    self._audio_queue.get_nowait()
+                    self._audio_queue.put_nowait(indata.copy())
+                except queue.Empty:
+                    pass
+
+        try:
+            stream = sd.InputStream(
+                samplerate=self.SAMPLE_RATE,
+                channels=self.CHANNELS,
+                dtype="int16",
+                blocksize=self.BLOCKSIZE,
+                device=dev,
+                callback=_cb,
+            )
+            stream.start()
+            with self._lock:
+                self._stream = stream
+            return True
+        except Exception as exc:
+            with self._lock:
+                self._state = "error"
+                self._message = f"Micrófono ocupado o no disponible: {exc}"
+                self._message_until = time.time() + 5.0
+            return False
+
+    def _close_stream(self) -> None:
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def _build_wake_recognizer(self) -> vosk.KaldiRecognizer:
+        assert self._model is not None
+        ww = self._wake_word
+        grammar = json.dumps(
+            [ww, f"oye {ww}", f"hey {ww}", f"hola {ww}", f"ok {ww}", "[unk]"],
+            ensure_ascii=False,
+        )
+        return vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE, grammar)
+
+    def _heard_wake_word(self, text: str) -> bool:
+        if not text:
+            return False
+        words = text.lower().strip().split()
+        return self._wake_word in words
+
+    def _transcribe_pcm(self, pcm_bytes: bytes, language: str) -> str:
+        audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
+        try:
+            text = self._recognizer.recognize_google(audio, language=language)
+            if text and text.strip():
+                return text.strip()
+        except sr.UnknownValueError:
+            return ""
+        except sr.RequestError:
+            pass
+        except Exception:
+            pass
+
+        # Offline fallback with open-vocabulary Vosk recognizer
+        if self._model is not None:
+            try:
+                rec = vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE)
+                rec.AcceptWaveform(pcm_bytes)
+                final = json.loads(rec.FinalResult() or "{}")
+                return str(final.get("text") or "").strip()
+            except Exception:
+                pass
+        return ""
+
+    def _run_loop(self) -> None:
+        vosk.SetLogLevel(-1)
+        with self._lock:
+            self._state = "loading_model"
+        try:
+            if self._model is None:
+                model_dir = ensure_vosk_model(
+                    on_status=lambda m: self.set_transient_message(m, 10.0)
+                )
+                self._model = vosk.Model(str(model_dir))
+        except Exception as exc:
+            with self._lock:
+                self._state = "error"
+                self._message = f"Error cargando modelo de voz: {exc}"
+                self._message_until = time.time() + 10.0
+            return
+
+        wake_rec = self._build_wake_recognizer()
+        noise_floor = 0.008
+        pre_roll: list[np.ndarray] = []
+
+        while not self._stop_event.is_set() and self._enabled:
+            if self._paused:
+                time.sleep(0.15)
+                continue
+
+            if self._stream is None:
+                if not self._open_stream():
+                    time.sleep(2.0)
+                    continue
+                with self._lock:
+                    self._state = "ready"
+                    self._level = 0.0
+
+            try:
+                chunk = self._audio_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+
+            now = time.time()
+            rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 32768.0
+            if rms < noise_floor * 2.2:
+                noise_floor = 0.96 * noise_floor + 0.04 * rms
+
+            pre_roll.append(chunk)
+            if len(pre_roll) > 4:  # 400ms pre-speech ring buffer
+                pre_roll.pop(0)
+
+            if now < self._mute_until:
+                continue
+
+            pcm_bytes = chunk.tobytes()
+            triggered = False
+            if wake_rec.AcceptWaveform(pcm_bytes):
+                res = json.loads(wake_rec.Result() or "{}")
+                if self._heard_wake_word(res.get("text", "")):
+                    triggered = True
+            else:
+                partial = json.loads(wake_rec.PartialResult() or "{}")
+                if self._heard_wake_word(partial.get("partial", "")):
+                    triggered = True
+
+            if not triggered or (now - self._last_wake_ts) < 2.2:
+                continue
+
+            # ==================== WAKE TRIGGERED -> CAPTURE HANDS-FREE COMMAND ====================
+            self._last_wake_ts = now
+            wake_rec.Reset()
+            with self._lock:
+                self._state = "listening"
+                self._level = 0.15
+
+            if self._on_play_sound:
+                try:
+                    self._on_play_sound("wake")
+                except Exception:
+                    pass
+
+            # Brief chime-tail skip + flush queued wake audio
+            chime_skip_until = time.time() + 0.28
+            while time.time() < chime_skip_until and not self._stop_event.is_set():
+                try:
+                    self._audio_queue.get(timeout=0.08)
+                except queue.Empty:
+                    pass
+
+            speech_thresh = max(0.014, min(0.08, noise_floor * 2.8))
+            cmd_chunks: list[np.ndarray] = list(pre_roll[-2:])
+            speech_started = False
+            consecutive_loud = 0
+            listen_start = time.time()
+            last_voice_ts = listen_start
+
+            while not self._stop_event.is_set() and not self._paused and self._enabled:
+                cur_t = time.time()
+                if not speech_started and (cur_t - listen_start) > 5.5:
+                    break
+                if speech_started and (cur_t - last_voice_ts) > 1.45:
+                    break
+                if (cur_t - listen_start) > 24.0:
+                    break
+
+                try:
+                    c_chunk = self._audio_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+
+                c_rms = float(np.sqrt(np.mean(c_chunk.astype(np.float32) ** 2))) / 32768.0
+                scaled = min(1.0, c_rms * 10.0)
+                with self._lock:
+                    self._level = 0.55 * self._level + 0.45 * scaled
+
+                if c_rms >= speech_thresh:
+                    consecutive_loud += 1
+                    last_voice_ts = cur_t
+                    if not speech_started and consecutive_loud >= 2:
+                        speech_started = True
+                else:
+                    consecutive_loud = 0
+
+                cmd_chunks.append(c_chunk)
+
+            if self._stop_event.is_set() or self._paused or not self._enabled:
+                continue
+
+            if not speech_started:
+                if self._on_play_sound:
+                    try:
+                        self._on_play_sound("cancel")
+                    except Exception:
+                        pass
+                self.set_transient_message("No te escuché", 2.4)
+                with self._lock:
+                    self._state = "ready"
+                    self._level = 0.0
+                continue
+
+            with self._lock:
+                self._state = "processing"
+                self._level = 0.0
+                lang = self._language
+
+            merged_pcm = np.concatenate(cmd_chunks, axis=0).tobytes()
+            text = self._transcribe_pcm(merged_pcm, lang)
+
+            with self._lock:
+                self._last_heard = text
+                self._mute_until = max(self._mute_until, time.time() + 0.5)
+
+            if not text:
+                if self._on_play_sound:
+                    try:
+                        self._on_play_sound("cancel")
+                    except Exception:
+                        pass
+                self.set_transient_message("No entendí el audio", 2.6)
+            else:
+                try:
+                    self._on_command_text(text)
+                except Exception:
+                    pass
+
+            # Drain audio accumulated during transcription/speech before resuming wake detection
+            while not self._audio_queue.empty():
+                try:
+                    self._audio_queue.get_nowait()
+                except queue.Empty:
+                    break
+            wake_rec.Reset()
+            with self._lock:
+                if self._enabled and not self._paused:
+                    self._state = "ready"
+                self._level = 0.0
+
+        self._close_stream()

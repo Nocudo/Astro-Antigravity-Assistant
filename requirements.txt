@@ -1,0 +1,12 @@
+pywebview>=6.0
+pystray>=0.19.5
+pillow>=10.0
+psutil>=6.0
+pywin32>=308
+pywinauto>=0.6.9
+markdown-it-py>=3.0
+numpy>=1.26
+sounddevice>=0.5
+SpeechRecognition>=3.10
+vosk>=0.3.41
+winotify>=1.1
