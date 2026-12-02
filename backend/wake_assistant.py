@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -20,8 +21,83 @@ import vosk
 
 from backend.config import get_config_dir
 
+LOG = logging.getLogger("antigravity_assistant.wake")
+
 VOSK_MODEL_NAME = "vosk-model-small-es-0.42"
 VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip"
+
+WAKE_PREFIXES = ("oye", "hey", "hola", "ok", "okay")
+WAKE_DECOY_WORDS = (
+    "rastro",
+    "maestro",
+    "castro",
+    "pasto",
+    "gasto",
+    "basto",
+    "nuestro",
+    "vuestro",
+    "cuatro",
+    "otro",
+    "otra",
+    "otros",
+    "centro",
+    "dentro",
+    "contra",
+    "extra",
+    "entre",
+    "esto",
+    "esta",
+    "este",
+    "estos",
+    "hasta",
+    "hacia",
+    "así",
+    "aquí",
+    "paso",
+    "caso",
+    "brazo",
+    "plazo",
+    "plato",
+    "rato",
+    "gato",
+    "pato",
+    "trato",
+    "cuarto",
+    "parte",
+    "arte",
+    "tarde",
+    "auto",
+    "alto",
+    "salto",
+    "más",
+    "mas",
+    "pero",
+    "como",
+    "para",
+    "todo",
+    "nada",
+    "algo",
+    "ahora",
+    "bueno",
+    "mira",
+    "escucha",
+    "música",
+    "hola",
+    "oye",
+    "hey",
+    "ok",
+    "que",
+    "con",
+    "por",
+    "los",
+    "las",
+    "una",
+    "uno",
+    "del",
+    "sin",
+    "son",
+    "hay",
+)
 
 
 def get_vosk_model_dir() -> Path:
@@ -98,12 +174,15 @@ class WakeWordAssistant:
         wake_word: str = "astro",
         language: str = "es-CO",
         device_index: int | None = None,
+        require_prefix: bool = False,
     ) -> None:
         self._on_command_text = on_command_text
         self._on_play_sound = on_play_sound
         self._wake_word = (wake_word or "astro").strip().lower()
         self._language = language or "es-CO"
         self._device_index = device_index
+        self._require_prefix = bool(require_prefix)
+        self._rebuild_grammar = False
 
         self._lock = threading.Lock()
         self._enabled = False
@@ -131,6 +210,13 @@ class WakeWordAssistant:
     def set_language(self, language: str) -> None:
         with self._lock:
             self._language = language or "es-CO"
+
+    def set_require_prefix(self, enabled: bool) -> None:
+        with self._lock:
+            val = bool(enabled)
+            if self._require_prefix != val:
+                self._require_prefix = val
+                self._rebuild_grammar = True
 
     def set_device_index(self, device_index: int | None) -> None:
         changed = False
@@ -264,17 +350,140 @@ class WakeWordAssistant:
     def _build_wake_recognizer(self) -> vosk.KaldiRecognizer:
         assert self._model is not None
         ww = self._wake_word
-        grammar = json.dumps(
-            [ww, f"oye {ww}", f"hey {ww}", f"hola {ww}", f"ok {ww}", "[unk]"],
-            ensure_ascii=False,
-        )
-        return vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE, grammar)
+        with self._lock:
+            req_prefix = self._require_prefix
+
+        phrases: list[str] = [f"oye {ww}", f"hey {ww}", f"hola {ww}", f"ok {ww}"]
+        if not req_prefix:
+            phrases.insert(0, ww)
+
+        find_word = getattr(self._model, "FindWord", None) or getattr(self._model, "vosk_model_find_word", None)
+        for decoy in WAKE_DECOY_WORDS:
+            if decoy == ww:
+                continue
+            try:
+                if find_word is None or find_word(decoy) >= 0:
+                    phrases.append(decoy)
+            except Exception:
+                continue
+        phrases.append("[unk]")
+
+        grammar = json.dumps(phrases, ensure_ascii=False)
+        rec = vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE, grammar)
+        rec.SetWords(True)
+        return rec
+
+    def _build_open_recognizer(self) -> vosk.KaldiRecognizer:
+        assert self._model is not None
+        rec = vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE)
+        rec.SetWords(True)
+        return rec
 
     def _heard_wake_word(self, text: str) -> bool:
         if not text:
             return False
         words = text.lower().strip().split()
         return self._wake_word in words
+
+    @staticmethod
+    def _speech_band_ratio(samples: np.ndarray, sample_rate: int = 16000) -> float:
+        """Measure share of acoustic energy in the human speech band (300-3400 Hz)."""
+        if samples.size < 320:
+            return 0.0
+        f = samples.astype(np.float32) / 32768.0
+        f = f - float(np.mean(f))
+        energy = float(np.sum(f * f))
+        if energy <= 1e-9:
+            return 0.0
+        spec = np.abs(np.fft.rfft(f)) ** 2
+        freqs = np.fft.rfftfreq(f.size, d=1.0 / float(sample_rate))
+        total = float(np.sum(spec))
+        if total <= 1e-12:
+            return 0.0
+        band_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+        return float(np.sum(spec[band_mask])) / total
+
+    @staticmethod
+    def _peak_frame_rms(samples: np.ndarray, frame_len: int = 1600) -> float:
+        if samples.size == 0:
+            return 0.0
+        f = samples.astype(np.float32) / 32768.0
+        if f.size <= frame_len:
+            return float(np.sqrt(np.mean(f * f)))
+        n_frames = f.size // frame_len
+        blocks = f[: n_frames * frame_len].reshape(n_frames, frame_len)
+        return float(np.max(np.sqrt(np.mean(blocks * blocks, axis=1))))
+
+    def _verify_wake_open_vocab(
+        self,
+        open_rec: vosk.KaldiRecognizer,
+        samples: np.ndarray,
+        noise_floor: float,
+        require_prefix: bool,
+    ) -> tuple[bool, str]:
+        """Stage-2 verification: energy, speech-band spectrum, and open-vocabulary word confidence."""
+        if samples.size < 1600:
+            return False, "too_short"
+
+        peak_rms = self._peak_frame_rms(samples, self.BLOCKSIZE)
+        if peak_rms < max(0.018, noise_floor * 2.3):
+            return False, f"low_rms:{peak_rms:.4f}"
+
+        band_ratio = self._speech_band_ratio(samples, self.SAMPLE_RATE)
+        if band_ratio < 0.45:
+            return False, f"non_speech_band:{band_ratio:.2f}"
+
+        open_rec.Reset()
+        open_rec.AcceptWaveform(samples.tobytes())
+        res = json.loads(open_rec.FinalResult() or "{}")
+        words = res.get("result") or []
+        full_text = str(res.get("text") or "").strip()
+
+        ww = self._wake_word
+        accepted_tokens = {ww, f"{ww}s"}
+        for idx, item in enumerate(words):
+            word = str(item.get("word") or "").strip().lower()
+            if word not in accepted_tokens:
+                continue
+            conf = float(item.get("conf") or 0.0)
+            dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
+            if dur < 0.16 or dur > 1.35:
+                continue
+
+            has_prefix = False
+            if idx > 0:
+                prev = words[idx - 1]
+                prev_word = str(prev.get("word") or "").strip().lower()
+                gap = float(item.get("start") or 0.0) - float(prev.get("end") or 0.0)
+                if prev_word in WAKE_PREFIXES and -0.1 <= gap <= 0.55:
+                    has_prefix = True
+
+            if require_prefix and not has_prefix:
+                continue
+
+            min_conf = 0.65 if has_prefix else 0.72
+            if conf >= min_conf:
+                return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
+            return False, f"low_conf:{full_text}:{conf:.2f}"
+
+        return False, f"no_wake_in_open:{full_text}"
+
+    def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> bool:
+        if peak_rms < max(0.018, noise_floor * 2.3):
+            return False
+        words = res.get("result") or []
+        if not words:
+            return self._heard_wake_word(res.get("text", ""))
+        ww = self._wake_word
+        for idx, item in enumerate(words):
+            w = str(item.get("word") or "").strip().lower()
+            if w != ww:
+                continue
+            conf = float(item.get("conf") or 0.0)
+            has_prefix = idx > 0 and str(words[idx - 1].get("word") or "").strip().lower() in WAKE_PREFIXES
+            if conf >= (0.72 if has_prefix else 0.85):
+                return True
+        return False
 
     def _transcribe_pcm(self, pcm_bytes: bytes, language: str) -> str:
         audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
@@ -318,14 +527,25 @@ class WakeWordAssistant:
             return
 
         wake_rec = self._build_wake_recognizer()
+        open_rec = self._build_open_recognizer()
         noise_floor = 0.008
+        ambient_rms: list[float] = []
         recent_rms: list[float] = []
+        wake_ring: list[np.ndarray] = []
         partial_wake_hits = 0
 
         while not self._stop_event.is_set() and self._enabled:
             if self._paused:
                 time.sleep(0.15)
                 continue
+
+            with self._lock:
+                rebuild = self._rebuild_grammar
+                self._rebuild_grammar = False
+                req_prefix = self._require_prefix
+            if rebuild:
+                wake_rec = self._build_wake_recognizer()
+                partial_wake_hits = 0
 
             if self._stream is None:
                 if not self._open_stream():
@@ -342,45 +562,67 @@ class WakeWordAssistant:
 
             now = time.time()
             rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 32768.0
-            if rms < noise_floor * 2.2:
-                noise_floor = 0.96 * noise_floor + 0.04 * rms
+            ambient_rms.append(rms)
+            if len(ambient_rms) > 30:  # ~3s rolling window adapts cleanly to music & fans
+                ambient_rms.pop(0)
+            if len(ambient_rms) >= 5:
+                noise_floor = max(0.006, min(0.12, float(np.percentile(ambient_rms, 25))))
+            else:
+                noise_floor = max(0.006, 0.9 * noise_floor + 0.1 * rms)
 
             recent_rms.append(rms)
             if len(recent_rms) > 4:
                 recent_rms.pop(0)
             peak_recent_rms = max(recent_rms) if recent_rms else rms
-            wake_energy_ok = peak_recent_rms >= max(0.014, noise_floor * 2.1)
+
+            flat = chunk.reshape(-1)
+            wake_ring.append(flat)
+            if len(wake_ring) > 14:  # ~1.4s rolling audio for Stage-2 open-vocab check
+                wake_ring.pop(0)
 
             if now < self._mute_until:
                 partial_wake_hits = 0
                 continue
 
             pcm_bytes = chunk.tobytes()
-            triggered = False
+            candidate = False
             if wake_rec.AcceptWaveform(pcm_bytes):
                 res = json.loads(wake_rec.Result() or "{}")
-                if self._heard_wake_word(res.get("text", "")) and wake_energy_ok:
-                    triggered = True
+                if self._stage1_final_hit(res, peak_recent_rms, noise_floor):
+                    candidate = True
                 partial_wake_hits = 0
             else:
                 partial = json.loads(wake_rec.PartialResult() or "{}")
                 ptext = partial.get("partial", "")
-                if self._heard_wake_word(ptext) and wake_energy_ok:
-                    # Two-word wake phrase ("oye astro", "hey astro") triggers on 1st hit;
-                    # bare "astro" requires 2 consecutive partial frames above energy threshold
-                    if len(ptext.strip().split()) >= 2:
-                        triggered = True
-                    else:
-                        partial_wake_hits += 1
-                        if partial_wake_hits >= 2:
-                            triggered = True
+                if self._heard_wake_word(ptext) and peak_recent_rms >= max(0.020, noise_floor * 2.5):
+                    pwords = ptext.strip().lower().split()
+                    has_prefix = len(pwords) >= 2 and any(p in WAKE_PREFIXES for p in pwords)
+                    partial_wake_hits += 1
+                    if (has_prefix and partial_wake_hits >= 2) or partial_wake_hits >= 3:
+                        candidate = True
                 else:
                     partial_wake_hits = 0
 
-            if not triggered or (now - self._last_wake_ts) < 2.2:
+            if not candidate or (now - self._last_wake_ts) < 2.4:
                 continue
 
             partial_wake_hits = 0
+
+            # Mandatory Stage-2 open-vocabulary + spectral verification
+            ring_samples = np.concatenate(wake_ring, axis=0) if wake_ring else flat
+            ok_wake, reason = self._verify_wake_open_vocab(
+                open_rec=open_rec,
+                samples=ring_samples,
+                noise_floor=noise_floor,
+                require_prefix=req_prefix,
+            )
+            if not ok_wake:
+                LOG.debug("Wake false-trigger rejected (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
+                wake_rec.Reset()
+                continue
+
+            LOG.info("Wake confirmed (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
+            wake_ring.clear()
 
             # ==================== WAKE TRIGGERED -> CAPTURE HANDS-FREE COMMAND ====================
             self._last_wake_ts = now
@@ -395,14 +637,14 @@ class WakeWordAssistant:
                 except Exception:
                     pass
 
-            # Drain only pre-trigger frames queued before wake; do NOT prepend pre_roll (avoids "-tro" tail bleed)
+            # Drain only pre-trigger frames queued before wake; do NOT prepend wake_ring (avoids "-tro" tail bleed)
             while not self._audio_queue.empty():
                 try:
                     self._audio_queue.get_nowait()
                 except queue.Empty:
                     break
 
-            speech_thresh = max(0.014, min(0.08, noise_floor * 2.6))
+            speech_thresh = max(0.018, min(0.10, noise_floor * 2.8))
             cmd_chunks: list[np.ndarray] = []
 
             # Brief 90ms window after chime: discard quiet frames, preserve immediate continuous speech!

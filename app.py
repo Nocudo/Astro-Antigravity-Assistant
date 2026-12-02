@@ -388,6 +388,7 @@ class AssistantApp:
             wake_word=str(self.config.get("wake_word") or "astro"),
             language=str(self.config.get("voice_language") or "es-CO"),
             device_index=self.config.get("audio_device_index"),
+            require_prefix=bool(self.config.get("wake_require_prefix", False)),
         )
         self.guard = SingleInstanceGuard()
 
@@ -701,7 +702,7 @@ class AssistantApp:
 
         if action == "new_chat":
             if not prompt:
-                res = open_conversation_in_antigravity("", new_conversation=True)
+                res = open_conversation_in_antigravity("", new_conversation=True, focus=False)
                 LOG.info("Astro bridge result (open new chat): %s", res)
                 if res.get("ok"):
                     self._play_wake_sound("sent")
@@ -907,6 +908,8 @@ class AssistantApp:
                     app.wake.set_device_index(cfg.get("audio_device_index"))
                 if "voice_language" in patch:
                     app.wake.set_language(str(cfg.get("voice_language") or "es-CO"))
+                if "wake_require_prefix" in patch:
+                    app.wake.set_require_prefix(bool(cfg.get("wake_require_prefix", False)))
                 with app._lock:
                     app._revision += 1
                 cfg["orb_mode"] = app._orb_mode

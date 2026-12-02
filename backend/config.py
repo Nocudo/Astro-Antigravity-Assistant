@@ -24,6 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tts_enabled": True,
     "wake_auto_send": True,
     "wake_new_conversation": True,
+    "wake_require_prefix": False,
     "include_cli_conversations": False,
     "voice_language": "es-CO",
     "audio_device_index": None,

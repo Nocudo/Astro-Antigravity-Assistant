@@ -128,6 +128,7 @@
     $("setSound").checked = sound;
     $("setWakeEnabled").checked = wakeOn;
     $("setWakeNewConv").checked = cfg.wake_new_conversation !== false;
+    $("setWakeRequirePrefix").checked = Boolean(cfg.wake_require_prefix);
     $("setTtsEnabled").checked = ttsOn;
     $("setAutoVoiceSend").checked = Boolean(cfg.auto_send_after_voice);
     $("setVoiceLang").value = cfg.voice_language || "es-CO";
@@ -1024,6 +1025,7 @@
     $("setSound").addEventListener("change", (e) => updateConfig({ sound_enabled: e.target.checked }));
     $("setWakeEnabled").addEventListener("change", (e) => updateConfig({ wake_word_enabled: e.target.checked }));
     $("setWakeNewConv").addEventListener("change", (e) => updateConfig({ wake_new_conversation: e.target.checked }));
+    $("setWakeRequirePrefix").addEventListener("change", (e) => updateConfig({ wake_require_prefix: e.target.checked }));
     $("setTtsEnabled").addEventListener("change", (e) => updateConfig({ tts_enabled: e.target.checked }));
     $("setAutoVoiceSend").addEventListener("change", (e) => updateConfig({ auto_send_after_voice: e.target.checked }));
     $("setVoiceLang").addEventListener("change", (e) => updateConfig({ voice_language: e.target.value }));
