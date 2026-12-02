@@ -109,4 +109,16 @@ class VoiceCommandRouterTest {
         assertEquals(VoiceCommand.Cancel, VoiceCommandRouter.route("no no"))
         assertEquals(VoiceCommand.OpenAstroHome, VoiceCommandRouter.route("Astro abrir astro"))
     }
+
+    @Test
+    fun `routes offline Vosk Spanish phonetic spellings to native apps`() {
+        assertEquals(VoiceCommand.OpenApp("YouTube", ""), VoiceCommandRouter.route("Astro abre yutu"))
+        assertEquals(VoiceCommand.OpenApp("YouTube Music", ""), VoiceCommandRouter.route("Astro abre yutu musica"))
+        assertEquals(VoiceCommand.OpenApp("WhatsApp", ""), VoiceCommandRouter.route("Astro abre guasap"))
+        assertEquals(VoiceCommand.OpenApp("Spotify", ""), VoiceCommandRouter.route("Astro abre espotifai"))
+        assertEquals(VoiceCommand.OpenApp("Chrome", ""), VoiceCommandRouter.route("Astro abre crom"))
+        assertEquals(VoiceCommand.OpenApp("TikTok", ""), VoiceCommandRouter.route("Astro abre tic toc"))
+        assertEquals(VoiceCommand.OpenApp("Termux", ""), VoiceCommandRouter.route("Astro abre termus"))
+        assertEquals(VoiceCommand.OpenApp("Facebook", ""), VoiceCommandRouter.route("Astro abre feisbuk"))
+    }
 }

@@ -52,6 +52,9 @@ class AndroidAppLauncher(private val context: Context) {
         KnownApp("TikTok", listOf("com.zhiliaoapp.musically"), null),
         KnownApp("X", listOf("com.twitter.android"), null),
         KnownApp("Telegram", listOf("org.telegram.messenger"), null),
+        KnownApp("Facebook", listOf("com.facebook.katana"), null),
+        KnownApp("Notas", listOf("com.samsung.android.app.notes", "com.google.android.keep"), null),
+        KnownApp("Contactos", listOf("com.samsung.android.app.contacts", "com.android.contacts"), null),
         KnownApp("Telefono", listOf("com.samsung.android.dialer", "com.android.dialer"), null),
         KnownApp("Mensajes", listOf("com.samsung.android.messaging", "com.google.android.apps.messaging"), null),
     )

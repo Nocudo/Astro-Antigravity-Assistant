@@ -7,12 +7,22 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
+data class MeshConversation(
+    val id: String,
+    val title: String,
+    val projectName: String,
+    val statusBadge: String,
+    val isRunning: Boolean,
+    val waitingForUser: Boolean,
+)
+
 data class MeshStatusResult(
     val ok: Boolean,
     val hostName: String,
     val runningCount: Int = 0,
     val attentionCount: Int = 0,
     val spokenStatus: String = "",
+    val conversations: List<MeshConversation> = emptyList(),
     val error: String = "",
 )
 
@@ -23,7 +33,7 @@ data class MeshPromptResult(
     val error: String = "",
 )
 
-/** Authenticated HTTP JSON client talking to miguel & miguel2 over Tailscale (:5765). */
+/** Authenticated HTTP JSON client talking to miguel, miguel2, s24, a54, and local over Tailscale (:5765). */
 class MeshBridgeClient {
 
     suspend fun fetchStatus(hostPort: String, token: String, label: String): MeshStatusResult =
@@ -47,12 +57,35 @@ class MeshBridgeClient {
                 }
                 val json = JSONObject(body)
                 val summary = json.optJSONObject("summary") ?: JSONObject()
+                val convList = mutableListOf<MeshConversation>()
+                val arr = json.optJSONArray("conversations")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val cid = item.optString("id", "").trim()
+                        val title = item.optString("title", "").trim()
+                            .ifBlank { item.optString("prompt", "").trim() }
+                            .ifBlank { cid.take(12) }
+                        if (title.isBlank()) continue
+                        convList.add(
+                            MeshConversation(
+                                id = cid,
+                                title = title,
+                                projectName = item.optString("project_name", "").trim(),
+                                statusBadge = item.optString("status_badge", "").trim(),
+                                isRunning = item.optBoolean("is_running", false),
+                                waitingForUser = item.optBoolean("waiting_for_user", false),
+                            ),
+                        )
+                    }
+                }
                 MeshStatusResult(
                     ok = true,
                     hostName = json.optString("host", label),
                     runningCount = summary.optInt("running_count", 0),
                     attentionCount = summary.optInt("attention_count", 0),
                     spokenStatus = json.optString("spoken_status", ""),
+                    conversations = convList,
                 )
             } catch (exc: Exception) {
                 MeshStatusResult(false, label, error = exc.message ?: "Sin conexión con $label")

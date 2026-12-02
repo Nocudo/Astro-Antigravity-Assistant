@@ -36,6 +36,14 @@ class AstroPrefs(context: Context) {
         get() = prefs.getBoolean("tts_enabled", true)
         set(value) = prefs.edit().putBoolean("tts_enabled", value).apply()
 
+    var offlineVoice: Boolean
+        get() = prefs.getBoolean("offline_voice", true)
+        set(value) = prefs.edit().putBoolean("offline_voice", value).apply()
+
+    var lockScreenEnabled: Boolean
+        get() = prefs.getBoolean("lock_screen_enabled", true)
+        set(value) = prefs.edit().putBoolean("lock_screen_enabled", value).apply()
+
     var defaultNode: String
         get() = prefs.getString("default_node", "miguel") ?: "miguel"
         set(value) = prefs.edit().putString("default_node", value).apply()

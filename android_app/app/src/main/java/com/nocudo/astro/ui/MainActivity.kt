@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
@@ -36,7 +37,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** Minimalist control hub for Astro voice activation and the 4-node Tailscale mesh. */
+/** Minimalist control hub for Astro voice activation, lock-screen, offline capture, and 4-node history. */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: AstroPrefs
@@ -46,14 +47,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvServiceState: TextView
     private lateinit var tvPermStatus: TextView
     private lateinit var tvMeshStatus: TextView
+    private lateinit var tvHistoryHeader: TextView
+    private lateinit var tvHistoryCount: TextView
+    private lateinit var tvHistoryEmpty: TextView
     private lateinit var tvTokenHint: TextView
     private lateinit var cardPerms: LinearLayout
+    private lateinit var llConversationsList: LinearLayout
     private lateinit var llSettingsPanel: LinearLayout
 
     private lateinit var swWakeEnabled: SwitchCompat
     private lateinit var swOrbEnabled: SwitchCompat
     private lateinit var swTtsEnabled: SwitchCompat
     private lateinit var swStrictPrefix: SwitchCompat
+    private lateinit var swOfflineVoice: SwitchCompat
+    private lateinit var swLockScreen: SwitchCompat
 
     private lateinit var nodeChips: Map<String, TextView>
     private var liveStatuses: Map<String, MeshStatusResult> = emptyMap()
@@ -84,6 +91,7 @@ class MainActivity : AppCompatActivity() {
         loadPrefsIntoViews()
         wireActions()
         updatePermissionsBanner()
+        renderConversationsForSelectedNode()
 
         if (prefs.wakeEnabled && hasMicPermission()) {
             AstroWakeService.startService(this)
@@ -117,14 +125,20 @@ class MainActivity : AppCompatActivity() {
         tvServiceState = findViewById(R.id.tvServiceState)
         tvPermStatus = findViewById(R.id.tvPermStatus)
         tvMeshStatus = findViewById(R.id.tvMeshStatus)
+        tvHistoryHeader = findViewById(R.id.tvHistoryHeader)
+        tvHistoryCount = findViewById(R.id.tvHistoryCount)
+        tvHistoryEmpty = findViewById(R.id.tvHistoryEmpty)
         tvTokenHint = findViewById(R.id.tvTokenHint)
         cardPerms = findViewById(R.id.cardPerms)
+        llConversationsList = findViewById(R.id.llConversationsList)
         llSettingsPanel = findViewById(R.id.llSettingsPanel)
 
         swWakeEnabled = findViewById(R.id.swWakeEnabled)
         swOrbEnabled = findViewById(R.id.swOrbEnabled)
         swTtsEnabled = findViewById(R.id.swTtsEnabled)
         swStrictPrefix = findViewById(R.id.swStrictPrefix)
+        swOfflineVoice = findViewById(R.id.swOfflineVoice)
+        swLockScreen = findViewById(R.id.swLockScreen)
 
         nodeChips = linkedMapOf(
             "miguel" to findViewById(R.id.chipNodeMiguel),
@@ -147,6 +161,8 @@ class MainActivity : AppCompatActivity() {
         swOrbEnabled.isChecked = prefs.floatingOrbEnabled
         swTtsEnabled.isChecked = prefs.ttsEnabled
         swStrictPrefix.isChecked = prefs.requirePrefix
+        swOfflineVoice.isChecked = prefs.offlineVoice
+        swLockScreen.isChecked = prefs.lockScreenEnabled
 
         etMiguelHost.setText(prefs.miguelHost)
         etMiguel2Host.setText(prefs.miguel2Host)
@@ -219,10 +235,20 @@ class MainActivity : AppCompatActivity() {
             refreshRunningServiceConfig()
         }
 
+        swOfflineVoice.setOnCheckedChangeListener { _, checked ->
+            prefs.offlineVoice = checked
+        }
+
+        swLockScreen.setOnCheckedChangeListener { _, checked ->
+            prefs.lockScreenEnabled = checked
+            refreshRunningServiceConfig()
+        }
+
         nodeChips.forEach { (key, view) ->
             view.setOnClickListener {
                 prefs.defaultNode = key
                 updateNodeChipsUi()
+                renderConversationsForSelectedNode()
             }
         }
 
@@ -270,6 +296,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderConversationsForSelectedNode() {
+        val selected = prefs.defaultNode
+        tvHistoryHeader.text = "Historial · $selected"
+        llConversationsList.removeAllViews()
+
+        val status = liveStatuses[selected]
+        if (status == null) {
+            tvHistoryCount.text = ""
+            tvHistoryEmpty.text = if (prefs.meshToken.isBlank()) "Falta token" else "Cargando..."
+            tvHistoryEmpty.visibility = View.VISIBLE
+            return
+        }
+        if (!status.ok) {
+            tvHistoryCount.text = ""
+            tvHistoryEmpty.text = "Sin conexión"
+            tvHistoryEmpty.visibility = View.VISIBLE
+            return
+        }
+
+        val items = status.conversations.take(10)
+        tvHistoryCount.text = "${status.conversations.size}"
+        if (items.isEmpty()) {
+            tvHistoryEmpty.text = "Sin conversaciones"
+            tvHistoryEmpty.visibility = View.VISIBLE
+            return
+        }
+
+        tvHistoryEmpty.visibility = View.GONE
+        val inflater = LayoutInflater.from(this)
+        val density = resources.displayMetrics.density
+        items.forEachIndexed { idx, conv ->
+            val row = inflater.inflate(R.layout.item_conversation_row, llConversationsList, false)
+            val tvDot = row.findViewById<TextView>(R.id.tvConvDot)
+            val tvTitle = row.findViewById<TextView>(R.id.tvConvTitle)
+            val tvMeta = row.findViewById<TextView>(R.id.tvConvMeta)
+
+            tvDot.setTextColor(
+                when {
+                    conv.isRunning -> 0xFF38BDF8.toInt()
+                    conv.waitingForUser -> 0xFFFBBF24.toInt()
+                    else -> 0xFF64748B.toInt()
+                },
+            )
+            tvTitle.text = conv.title
+            tvTitle.setTypeface(null, if (conv.isRunning) Typeface.BOLD else Typeface.NORMAL)
+            tvMeta.text = listOf(conv.projectName, conv.statusBadge)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+                .ifBlank { selected }
+
+            llConversationsList.addView(row)
+            if (idx < items.lastIndex) {
+                val divider = View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        maxOf(1, (1f * density).toInt()),
+                    )
+                    setBackgroundColor(0xFF1E293B.toInt())
+                }
+                llConversationsList.addView(divider)
+            }
+        }
+    }
+
     private fun refreshRunningServiceConfig() {
         if (AstroWakeService.isRunning) {
             startService(Intent(this, AstroWakeService::class.java).setAction(AstroWakeService.ACTION_REFRESH_CONFIG))
@@ -296,6 +386,7 @@ class MainActivity : AppCompatActivity() {
                     if (res.ok) {
                         etQuickPrompt.setText("")
                         Toast.makeText(this@MainActivity, "✓ ${res.hostName}", Toast.LENGTH_SHORT).show()
+                        refreshMeshStatus()
                     } else {
                         Toast.makeText(this@MainActivity, res.error, Toast.LENGTH_LONG).show()
                     }
@@ -309,6 +400,7 @@ class MainActivity : AppCompatActivity() {
         val token = prefs.meshToken
         if (token.isBlank()) {
             tvMeshStatus.text = "Falta token (⚙)"
+            renderConversationsForSelectedNode()
             return
         }
         tvMeshStatus.text = "Actualizando..."
@@ -318,17 +410,22 @@ class MainActivity : AppCompatActivity() {
                 val m2 = async { meshClient.fetchStatus(prefs.miguel2Host, token, "miguel2") }
                 val s24 = async { meshClient.fetchStatus(prefs.s24Host, token, "s24") }
                 val a54 = async { meshClient.fetchStatus(prefs.a54Host, token, "a54") }
+                val local = async { meshClient.fetchStatus(AstroPrefs.DEFAULT_LOCAL_HOST, token, "local") }
                 linkedMapOf(
                     "miguel" to m1.await(),
                     "miguel2" to m2.await(),
                     "s24" to s24.await(),
                     "a54" to a54.await(),
+                    "local" to local.await(),
                 )
             }
             liveStatuses = results
             updateNodeChipsUi()
-            tvMeshStatus.text = results.entries.joinToString(" · ") { (k, res) ->
-                if (res.ok) "$k:${res.runningCount}" else "$k:off"
+            renderConversationsForSelectedNode()
+            val summaryKeys = listOf("miguel", "miguel2", "s24", "a54")
+            tvMeshStatus.text = summaryKeys.joinToString(" · ") { k ->
+                val res = results[k]
+                if (res?.ok == true) "$k:${res.runningCount}" else "$k:off"
             }
         }
     }

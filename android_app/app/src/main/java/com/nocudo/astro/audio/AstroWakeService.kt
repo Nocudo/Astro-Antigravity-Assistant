@@ -1,6 +1,7 @@
 package com.nocudo.astro.audio
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -18,12 +19,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.nocudo.astro.R
+import com.nocudo.astro.assist.AstroAssistActivity
 import com.nocudo.astro.data.AstroPrefs
 import com.nocudo.astro.domain.RecognitionSummary
 import com.nocudo.astro.domain.RecognizedWord
@@ -50,9 +53,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Always-on Gemini-style foreground service listening locally (100% offline via Vosk) for "Astro",
- * then sliding up the bottom overlay sheet and routing spoken actions cleanly.
+ * capturing commands offline by default, and supporting lock-screen wake & execution.
  */
 class AstroWakeService : Service() {
+
+    interface LockSheetBridge {
+        fun onSheetShow(header: String, node: String, transcript: String)
+        fun onSheetTranscript(text: String, isPartial: Boolean)
+        fun onSheetWaveform(rmsNorm: Float)
+        fun onSheetResult(header: String, body: String, isSuccess: Boolean, autoCloseMs: Long)
+        fun onDismissLockSheet()
+        fun onRequestUnlockThen(action: () -> Unit)
+    }
 
     companion object {
         private const val TAG = "AstroWakeService"
@@ -72,11 +84,31 @@ class AstroWakeService : Service() {
         var statusSummary: String = "Inactivo"
             private set
 
+        @Volatile
+        var lockSheetBridge: LockSheetBridge? = null
+
+        @Volatile
+        private var activeInstance: AstroWakeService? = null
+
         fun startService(context: Context, triggerListen: Boolean = false) {
             val intent = Intent(context, AstroWakeService::class.java).apply {
                 action = if (triggerListen) ACTION_TRIGGER_LISTEN else ACTION_START
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun cycleNode(): String = activeInstance?.cycleDefaultNode() ?: ""
+
+        fun requestQuickStatus() {
+            activeInstance?.triggerQuickStatus()
+        }
+
+        fun cancelCurrentListen() {
+            activeInstance?.cancelActiveCapture()
+        }
+
+        fun replayLockSheetState() {
+            activeInstance?.pushCachedSheetState()
         }
     }
 
@@ -88,6 +120,7 @@ class AstroWakeService : Service() {
     private lateinit var prefs: AstroPrefs
     private lateinit var sounds: SoundEffects
     private lateinit var capturer: SpeechCommandCapturer
+    private lateinit var voskCapturer: VoskCommandCapturer
     private lateinit var appLauncher: AndroidAppLauncher
     private lateinit var meshClient: MeshBridgeClient
     private lateinit var overlay: AstroOverlayController
@@ -96,16 +129,29 @@ class AstroWakeService : Service() {
 
     private var voskModel: Model? = null
     private var wakeThread: Thread? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
     @Volatile
     private var lastWakeTs: Long = 0L
 
+    @Volatile
+    private var cachedSheetHeader: String = "Escuchando..."
+
+    @Volatile
+    private var cachedSheetNode: String = "miguel"
+
+    @Volatile
+    private var cachedSheetBody: String = "Habla..."
+
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         isRunning = true
         statusSummary = "Cargando..."
         prefs = AstroPrefs(this)
         sounds = SoundEffects(this)
         capturer = SpeechCommandCapturer(this)
+        voskCapturer = VoskCommandCapturer()
         appLauncher = AndroidAppLauncher(this)
         meshClient = MeshBridgeClient()
 
@@ -113,17 +159,8 @@ class AstroWakeService : Service() {
             context = this,
             onTapOrb = { triggerListenSession() },
             onCancelSheet = { cancelActiveCapture() },
-            onSwitchNode = {
-                val nodes = AstroPrefs.ORDERED_NODES
-                val idx = nodes.indexOf(prefs.defaultNode)
-                val next = nodes[(idx + 1) % nodes.size]
-                prefs.defaultNode = next
-                next
-            },
-            onQuickStatus = {
-                capturer.cancel()
-                executeCommand(VoiceCommand.QueryStatus(TargetNode.DEFAULT))
-            },
+            onSwitchNode = { cycleDefaultNode() },
+            onQuickStatus = { triggerQuickStatus() },
         )
 
         tts = TextToSpeech(this) { status ->
@@ -138,6 +175,7 @@ class AstroWakeService : Service() {
 
         ensureNotificationChannel()
         startForegroundCompat()
+        syncPartialWakeLock()
         overlay.setOrbVisible(prefs.floatingOrbEnabled)
 
         scope.launch {
@@ -150,7 +188,7 @@ class AstroWakeService : Service() {
                 }
             } catch (exc: Exception) {
                 Log.e(TAG, "Failed loading Vosk model", exc)
-                statusSummary = "Error modelo de voz: ${exc.message}"
+                statusSummary = "Error voz"
             }
         }
     }
@@ -164,6 +202,7 @@ class AstroWakeService : Service() {
             ACTION_TRIGGER_LISTEN -> triggerListenSession()
             ACTION_REFRESH_CONFIG -> {
                 overlay.setOrbVisible(prefs.floatingOrbEnabled)
+                syncPartialWakeLock()
                 if (prefs.wakeEnabled) {
                     if (wakeThread?.isAlive != true && voskModel != null) startWakeThread()
                 } else {
@@ -173,6 +212,67 @@ class AstroWakeService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun cycleDefaultNode(): String {
+        val nodes = AstroPrefs.ORDERED_NODES
+        val idx = nodes.indexOf(prefs.defaultNode)
+        val next = nodes[(idx + 1) % nodes.size]
+        prefs.defaultNode = next
+        cachedSheetNode = next
+        return next
+    }
+
+    private fun triggerQuickStatus() {
+        capturer.cancel()
+        voskCapturer.cancel()
+        executeCommand(VoiceCommand.QueryStatus(TargetNode.DEFAULT))
+    }
+
+    private fun pushCachedSheetState() {
+        lockSheetBridge?.onSheetShow(cachedSheetHeader, cachedSheetNode, cachedSheetBody)
+    }
+
+    private fun syncPartialWakeLock() {
+        val want = prefs.wakeEnabled && prefs.lockScreenEnabled
+        if (want) {
+            if (wakeLock?.isHeld != true) {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Astro:WakeLoop").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } else {
+            releasePartialWakeLock()
+        }
+    }
+
+    private fun releasePartialWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenForInteraction() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val km = getSystemService(KeyguardManager::class.java)
+        if (!pm.isInteractive || km?.isKeyguardLocked == true) {
+            try {
+                val screenLock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "Astro:ScreenWake",
+                )
+                screenLock.acquire(12_000L)
+            } catch (exc: Exception) {
+                Log.w(TAG, "Screen wake lock failed", exc)
+            }
+        }
     }
 
     private fun startForegroundCompat() {
@@ -190,7 +290,9 @@ class AstroWakeService : Service() {
             CHANNEL_ID,
             getString(R.string.wake_service_channel_name),
             NotificationManager.IMPORTANCE_LOW,
-        )
+        ).apply {
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
         nm.createNotificationChannel(ch)
     }
 
@@ -209,6 +311,7 @@ class AstroWakeService : Service() {
             .setSmallIcon(R.drawable.ic_notif_astro)
             .setContentTitle(getString(R.string.wake_service_notif_title))
             .setContentText(getString(R.string.wake_service_notif_body))
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openIntent)
             .addAction(0, "Hablar ahora", listenIntent)
             .setOngoing(true)
@@ -368,7 +471,6 @@ class AstroWakeService : Service() {
                         lastWakeTs = now
                         gate.clearRing()
                         stage1.reset()
-                        // Release AudioRecord immediately so SpeechRecognizer gets clean mic access!
                         releaseAudioRecord(recorder)
                         recorder = null
                         mainHandler.post { triggerListenSession() }
@@ -385,7 +487,7 @@ class AstroWakeService : Service() {
             // Normal stop
         } catch (exc: Exception) {
             Log.e(TAG, "Wake loop crashed", exc)
-            statusSummary = "Error en bucle de escucha: ${exc.message}"
+            statusSummary = "Error escucha"
         } finally {
             recorder?.let { releaseAudioRecord(it) }
             stage1.close()
@@ -429,40 +531,119 @@ class AstroWakeService : Service() {
         }
     }
 
+    private fun showSheetBoth(node: String, header: String = "Escuchando...", body: String = "Habla...") {
+        cachedSheetHeader = header
+        cachedSheetNode = node
+        cachedSheetBody = body
+        overlay.showGeminiSheet(node, header = header, promptHint = body)
+        lockSheetBridge?.onSheetShow(header, node, body)
+    }
+
+    private fun updateWaveformBoth(rms: Float) {
+        overlay.updateWaveform(rms)
+        lockSheetBridge?.onSheetWaveform(rms)
+    }
+
+    private fun updateTranscriptBoth(text: String, isPartial: Boolean) {
+        cachedSheetBody = text
+        overlay.updateTranscript(text, isPartial = isPartial)
+        lockSheetBridge?.onSheetTranscript(text, isPartial)
+    }
+
+    private fun showResultBoth(header: String, body: String, isSuccess: Boolean, delayMs: Long) {
+        overlay.showResultAndAutoClose(header, body, isSuccess = isSuccess, delayMs = delayMs)
+        lockSheetBridge?.onSheetResult(header, body, isSuccess, delayMs)
+    }
+
     fun triggerListenSession() {
         if (!hasRecordAudioPermission()) {
-            Toast.makeText(this, "Concede el permiso de micrófono en Astro", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Concede permiso de micrófono", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val km = getSystemService(KeyguardManager::class.java)
+        val isLocked = km?.isKeyguardLocked == true
+        if (isLocked && !prefs.lockScreenEnabled) {
             return
         }
         if (!activelyCapturing.compareAndSet(false, true)) return
 
         statusSummary = "Escuchando..."
         sounds.playWake()
-        overlay.showGeminiSheet(prefs.defaultNode)
 
-        // Small 90ms delay so AudioRecord finishes releasing cleanly before SpeechRecognizer binds the mic
+        if (prefs.lockScreenEnabled) {
+            wakeScreenForInteraction()
+            if (isLocked) {
+                startActivity(
+                    Intent(this, AstroAssistActivity::class.java).apply {
+                        putExtra(AstroAssistActivity.EXTRA_LOCKSCREEN_HOST, true)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    },
+                )
+            }
+        }
+
+        val modeLabel = if (prefs.offlineVoice && voskModel != null) "Escuchando (offline)..." else "Escuchando..."
+        showSheetBoth(prefs.defaultNode, header = modeLabel, body = "Habla...")
+
+        // Small 90ms delay so AudioRecord finishes releasing cleanly before next mic bind
         mainHandler.postDelayed({
-            capturer.start(
-                language = "es-CO",
-                onRms = { rms -> overlay.updateWaveform(rms) },
-                onPartial = { text -> overlay.updateTranscript(text, isPartial = true) },
-                onResult = { text ->
-                    overlay.updateTranscript(text, isPartial = false)
-                    val cmd = VoiceCommandRouter.route(text) { q -> appLauncher.isInstalledAppMatch(q) }
-                    executeCommand(cmd)
-                },
-                onError = { errMsg ->
-                    sounds.playCancel()
-                    overlay.showResultAndAutoClose("Astro", errMsg, isSuccess = false, delayMs = 1700L)
-                    finishCapture()
-                },
-            )
+            if (!activelyCapturing.get()) return@postDelayed
+            startCapturePipeline()
         }, 90L)
+    }
+
+    private fun startCapturePipeline() {
+        val model = voskModel
+        if (prefs.offlineVoice && model != null) {
+            startOfflineVoskCapture(model)
+            return
+        }
+        capturer.start(
+            language = "es-CO",
+            onRms = { rms -> updateWaveformBoth(rms) },
+            onPartial = { text -> updateTranscriptBoth(text, isPartial = true) },
+            onResult = { text ->
+                updateTranscriptBoth(text, isPartial = false)
+                val cmd = VoiceCommandRouter.route(text) { q -> appLauncher.isInstalledAppMatch(q) }
+                executeCommand(cmd)
+            },
+            onError = { errMsg ->
+                if (model != null && (errMsg.contains("conexión", ignoreCase = true) || errMsg.contains("disponible", ignoreCase = true))) {
+                    showSheetBoth(prefs.defaultNode, header = "Escuchando (offline)...", body = "Habla...")
+                    startOfflineVoskCapture(model)
+                } else {
+                    sounds.playCancel()
+                    showResultBoth("Astro", errMsg, isSuccess = false, delayMs = 1700L)
+                    finishCapture()
+                }
+            },
+        )
+    }
+
+    private fun startOfflineVoskCapture(model: Model) {
+        voskCapturer.start(
+            model = model,
+            onRms = { rms -> updateWaveformBoth(rms) },
+            onPartial = { text -> updateTranscriptBoth(text, isPartial = true) },
+            onResult = { text ->
+                updateTranscriptBoth(text, isPartial = false)
+                val cmd = VoiceCommandRouter.route(text) { q -> appLauncher.isInstalledAppMatch(q) }
+                executeCommand(cmd)
+            },
+            onError = { errMsg ->
+                sounds.playCancel()
+                showResultBoth("Astro", errMsg, isSuccess = false, delayMs = 1700L)
+                finishCapture()
+            },
+        )
     }
 
     private fun cancelActiveCapture() {
         capturer.cancel()
+        voskCapturer.cancel()
         sounds.playCancel()
+        overlay.hideGeminiSheet()
+        lockSheetBridge?.onDismissLockSheet()
         finishCapture()
     }
 
@@ -476,58 +657,79 @@ class AstroWakeService : Service() {
         when (cmd) {
             is VoiceCommand.Cancel -> {
                 sounds.playCancel()
-                overlay.showResultAndAutoClose("Astro", "Cancelado", isSuccess = false, delayMs = 1200L)
+                showResultBoth("Astro", "Cancelado", isSuccess = false, delayMs = 1100L)
                 finishCapture()
             }
             is VoiceCommand.OpenAstroHome -> {
                 sounds.playSent()
                 overlay.hideGeminiSheet()
-                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                val bridge = lockSheetBridge
+                val openHome = {
+                    startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+                if (bridge != null) {
+                    bridge.onRequestUnlockThen { openHome() }
+                } else {
+                    openHome()
+                }
                 finishCapture()
             }
             is VoiceCommand.OpenApp -> {
+                val km = getSystemService(KeyguardManager::class.java)
+                val bridge = lockSheetBridge
+                if (km?.isKeyguardLocked == true && bridge != null) {
+                    sounds.playSent()
+                    overlay.hideGeminiSheet()
+                    bridge.onRequestUnlockThen {
+                        val res = appLauncher.launch(cmd.appQuery, cmd.searchQuery)
+                        speakIfEnabled(res.message)
+                    }
+                    finishCapture()
+                    return
+                }
+
                 val res = appLauncher.launch(cmd.appQuery, cmd.searchQuery)
                 if (res.ok) {
                     sounds.playSent()
-                    overlay.showResultAndAutoClose("Abriendo", res.message, isSuccess = true, delayMs = 1400L)
+                    showResultBoth("Abriendo", res.message, isSuccess = true, delayMs = 1300L)
                     speakIfEnabled(res.message)
                 } else {
                     sounds.playCancel()
-                    overlay.showResultAndAutoClose("Astro", res.message, isSuccess = false, delayMs = 2000L)
+                    showResultBoth("Astro", res.message, isSuccess = false, delayMs = 1900L)
                     speakIfEnabled(res.message)
                 }
                 finishCapture()
             }
             is VoiceCommand.QueryStatus -> {
                 val (label, host) = prefs.resolveHost(cmd.node.key)
-                overlay.showGeminiSheet(label, header = "Consultando $label...", promptHint = "Leyendo tareas activas...")
+                showSheetBoth(label, header = "Consultando $label...", body = "Leyendo...")
                 scope.launch {
                     val res = meshClient.fetchStatus(host, prefs.meshToken, label)
                     if (res.ok) {
                         sounds.playSent()
                         val msg = res.spokenStatus.ifBlank { "${res.runningCount} activas en $label" }
-                        overlay.showResultAndAutoClose("Estado — ${res.hostName}", msg, isSuccess = true, delayMs = 3400L)
+                        showResultBoth("Estado · ${res.hostName}", msg, isSuccess = true, delayMs = 3400L)
                         speakIfEnabled(msg)
                     } else {
                         sounds.playCancel()
-                        overlay.showResultAndAutoClose("Error — $label", res.error, isSuccess = false, delayMs = 2500L)
-                        speakIfEnabled("No pude conectar con $label")
+                        showResultBoth("Error · $label", res.error, isSuccess = false, delayMs = 2400L)
+                        speakIfEnabled("Sin conexión con $label")
                     }
                     finishCapture()
                 }
             }
             is VoiceCommand.SendToNode -> {
                 val (label, host) = prefs.resolveHost(cmd.node.key)
-                overlay.showGeminiSheet(label, header = "Enviando a $label...", promptHint = cmd.prompt)
+                showSheetBoth(label, header = "Enviando a $label...", body = cmd.prompt)
                 scope.launch {
                     val res = meshClient.sendPrompt(host, prefs.meshToken, label, cmd.prompt, cmd.newConversation)
                     if (res.ok) {
                         sounds.playSent()
-                        overlay.showResultAndAutoClose("✓ Enviado a ${res.hostName}", cmd.prompt, isSuccess = true, delayMs = 2200L)
+                        showResultBoth("✓ ${res.hostName}", cmd.prompt, isSuccess = true, delayMs = 2200L)
                         speakIfEnabled("Enviado a $label")
                     } else {
                         sounds.playCancel()
-                        overlay.showResultAndAutoClose("No se pudo enviar ($label)", res.error, isSuccess = false, delayMs = 2600L)
+                        showResultBoth("Error ($label)", res.error, isSuccess = false, delayMs = 2500L)
                         speakIfEnabled("No pude enviar a $label")
                     }
                     finishCapture()
@@ -542,12 +744,16 @@ class AstroWakeService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         isRunning = false
         statusSummary = "Detenido"
         stopWakeThread()
         capturer.cancel()
+        voskCapturer.cancel()
+        releasePartialWakeLock()
         overlay.setOrbVisible(false)
         overlay.hideGeminiSheet()
+        lockSheetBridge?.onDismissLockSheet()
         sounds.release()
         tts?.stop()
         tts?.shutdown()

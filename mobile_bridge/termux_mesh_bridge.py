@@ -2,7 +2,7 @@
 """Authenticated Tailscale Mesh Bridge for Termux `agy` CLI instances (s24 / a54).
 
 Exposes the exact same HTTP JSON contract as Windows `backend/mesh_api.py`:
-- GET  /api/status : returns tracked agy runs and spoken status summary
+- GET  /api/status : returns Astro-launched jobs + real `agy` CLI conversation history
 - POST /api/prompt : starts `agy -p <prompt>` asynchronously and notifies on completion
 """
 
@@ -27,6 +27,7 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path("~/.config/astro_bridge/config.json").expanduser()
 DEFAULT_JOBS_PATH = Path("~/.config/astro_bridge/jobs.json").expanduser()
+DEFAULT_AGY_META_PATH = Path("~/.gemini/antigravity-cli/cache/conversation_metadata.json").expanduser()
 
 ALLOWED_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
@@ -59,6 +60,68 @@ def load_token(config_path: Path) -> str:
         return ""
 
 
+def _extract_project_name(workspace_uris: Any) -> str:
+    if isinstance(workspace_uris, list) and workspace_uris:
+        first = str(workspace_uris[0] or "").strip()
+        if first:
+            cleaned = first.removeprefix("file://").rstrip("/")
+            base = os.path.basename(cleaned)
+            if base:
+                return base
+    return "Termux"
+
+
+def load_agy_cli_conversations(meta_path: Path, limit: int = 15) -> list[dict[str, Any]]:
+    """Read real `agy` CLI conversation metadata sorted newest-first."""
+    if not meta_path.exists():
+        return []
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+
+    raw_convs = data.get("conversations")
+    if not isinstance(raw_convs, dict):
+        return []
+
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for key_id, entry in raw_convs.items():
+        if not isinstance(entry, dict):
+            continue
+        summary = entry.get("summary")
+        if not isinstance(summary, dict):
+            continue
+        if entry.get("is_internal") or summary.get("Internal"):
+            continue
+
+        cid = str(summary.get("ID") or key_id or "").strip()
+        if not cid:
+            continue
+        raw_title = str(summary.get("Title") or "").strip()
+        if not raw_title:
+            raw_title = " ".join(str(summary.get("Preview") or "").split())[:60].strip()
+        title = raw_title or cid[:12]
+
+        updated_at = str(summary.get("UpdatedAt") or entry.get("last_modified_time") or "")
+        project_name = _extract_project_name(summary.get("WorkspaceURIs"))
+        parsed.append(
+            (
+                updated_at,
+                {
+                    "id": cid,
+                    "title": title,
+                    "project_name": project_name,
+                    "status_badge": "Terminó",
+                    "is_running": False,
+                    "waiting_for_user": False,
+                },
+            )
+        )
+
+    parsed.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in parsed[:limit]]
+
+
 def send_termux_notification(title: str, content: str) -> None:
     """Emit a Termux notification if termux-notification is installed."""
     exe = shutil.which("termux-notification")
@@ -77,13 +140,21 @@ def send_termux_notification(title: str, content: str) -> None:
 
 
 class BridgeState:
-    """Thread-safe tracker for Termux `agy` background jobs."""
+    """Thread-safe tracker for Termux `agy` background jobs and conversation history."""
 
-    def __init__(self, node_name: str, token: str, jobs_path: Path, agy_bin: str = "agy") -> None:
+    def __init__(
+        self,
+        node_name: str,
+        token: str,
+        jobs_path: Path,
+        agy_bin: str = "agy",
+        agy_meta_path: Path = DEFAULT_AGY_META_PATH,
+    ) -> None:
         self.node_name = node_name
         self.token = token
         self.jobs_path = jobs_path
         self.agy_bin = agy_bin
+        self.agy_meta_path = agy_meta_path
         self._lock = threading.Lock()
         self._jobs: list[dict[str, Any]] = self._load_jobs()
 
@@ -113,27 +184,58 @@ class BridgeState:
             return False
         return hmac.compare_digest(header_value.strip(), self.token)
 
+    def _normalize_job_entry(self, job: dict[str, Any]) -> dict[str, Any]:
+        status = str(job.get("status") or "done")
+        badge = "Ejecutando..." if status == "running" else ("Error" if status == "error" else "Terminó")
+        prompt = " ".join(str(job.get("prompt") or "").split())
+        title = prompt[:80] if prompt else str(job.get("id") or "agy")
+        return {
+            "id": str(job.get("id") or ""),
+            "title": title,
+            "project_name": "agy",
+            "status_badge": badge,
+            "is_running": status == "running",
+            "waiting_for_user": False,
+        }
+
     def get_status_payload(self) -> dict[str, Any]:
         with self._lock:
             jobs_copy = [dict(j) for j in self._jobs[:20]]
-        running = sum(1 for j in jobs_copy if j.get("status") == "running")
+
+        normalized_jobs = [self._normalize_job_entry(j) for j in jobs_copy]
+        cli_convs = load_agy_cli_conversations(self.agy_meta_path, limit=15)
+
+        seen_ids: set[str] = set()
+        merged: list[dict[str, Any]] = []
+        for item in normalized_jobs + cli_convs:
+            cid = item.get("id") or ""
+            if cid and cid in seen_ids:
+                continue
+            if cid:
+                seen_ids.add(cid)
+            merged.append(item)
+            if len(merged) >= 15:
+                break
+
+        running = sum(1 for item in merged if item.get("is_running"))
         errors = sum(1 for j in jobs_copy if j.get("status") == "error")
         if running > 0:
             spoken = f"{running} tarea activa en {self.node_name}"
-        elif jobs_copy:
+        elif merged:
             spoken = f"Listo en {self.node_name}"
         else:
             spoken = f"{self.node_name} en linea"
+
         return {
             "ok": True,
             "host": self.node_name,
             "summary": {
                 "running_count": running,
                 "attention_count": errors,
-                "conversations_count": len(jobs_copy),
+                "conversations_count": len(merged),
             },
             "spoken_status": spoken,
-            "conversations": jobs_copy,
+            "conversations": merged,
         }
 
     def start_prompt(self, prompt: str, new_conversation: bool = True) -> str:
@@ -291,31 +393,80 @@ def make_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
 
 
 def run_self_test() -> int:
-    """Run ephemeral HTTP auth and status verification without invoking `agy`."""
+    """Run loopback auth + mock agy conversation metadata verification."""
     test_token = "self-test-token-123456"
     with tempfile.TemporaryDirectory() as tmp:
         jobs_path = Path(tmp) / "jobs.json"
-        state = BridgeState(node_name="test-mobile", token=test_token, jobs_path=jobs_path)
+        meta_path = Path(tmp) / "conversation_metadata.json"
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "conversations": {
+                        "conv-internal": {
+                            "is_internal": True,
+                            "summary": {
+                                "ID": "conv-internal",
+                                "Title": "Hidden Internal",
+                                "UpdatedAt": "2026-12-02T10:00:00Z",
+                                "Internal": True,
+                            },
+                        },
+                        "conv-old": {
+                            "is_internal": False,
+                            "summary": {
+                                "ID": "conv-old",
+                                "Title": "Older Task",
+                                "UpdatedAt": "2026-12-01T10:00:00Z",
+                                "WorkspaceURIs": ["file:///data/data/com.termux/files/home/cel-cli"],
+                            },
+                        },
+                        "conv-new": {
+                            "is_internal": False,
+                            "summary": {
+                                "ID": "conv-new",
+                                "Title": "Latest Task",
+                                "UpdatedAt": "2026-12-02T12:00:00Z",
+                                "WorkspaceURIs": ["file:///data/data/com.termux/files/home"],
+                            },
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        state = BridgeState(
+            node_name="test-mobile",
+            token=test_token,
+            jobs_path=jobs_path,
+            agy_meta_path=meta_path,
+        )
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{port}/api/status"
-            # 1. Missing token -> HTTP 401
             try:
                 urllib.request.urlopen(url, timeout=3)
                 raise AssertionError("Expected 401 without token")
             except urllib.error.HTTPError as exc:
                 assert exc.code == 401, f"Expected 401, got {exc.code}"
 
-            # 2. Valid token -> HTTP 200
             req = urllib.request.Request(url, headers={"X-Astro-Token": test_token})
             with urllib.request.urlopen(req, timeout=3) as resp:
                 assert resp.status == 200, f"Expected 200, got {resp.status}"
                 payload = json.loads(resp.read().decode("utf-8"))
                 assert payload.get("ok") is True
                 assert payload.get("host") == "test-mobile"
+                convs = payload.get("conversations") or []
+                assert len(convs) == 2, f"Expected 2 non-internal convs, got {len(convs)}"
+                assert convs[0]["id"] == "conv-new"
+                assert convs[0]["title"] == "Latest Task"
+                assert convs[0]["project_name"] == "home"
+                assert convs[1]["id"] == "conv-old"
+                assert convs[1]["project_name"] == "cel-cli"
+                assert payload["summary"]["conversations_count"] == 2
             print("SELF_TEST_OK")
             return 0
         finally:
@@ -329,6 +480,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=5765, help="TCP port to bind (default 5765)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="JSON config path")
     parser.add_argument("--jobs", type=Path, default=DEFAULT_JOBS_PATH, help="Jobs persistence path")
+    parser.add_argument("--agy-meta", type=Path, default=DEFAULT_AGY_META_PATH, help="agy metadata cache path")
     parser.add_argument("--agy-bin", default="agy", help="Path or binary name for agy CLI")
     parser.add_argument("--self-test", action="store_true", help="Run loopback auth self-test and exit")
     args = parser.parse_args()
@@ -345,6 +497,7 @@ def main() -> int:
         token=token,
         jobs_path=args.jobs,
         agy_bin=args.agy_bin,
+        agy_meta_path=args.agy_meta,
     )
     server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state))
     print(f"Astro Termux bridge [{args.node_name}] listening on 0.0.0.0:{args.port}", flush=True)
