@@ -1,12 +1,25 @@
 package com.nocudo.astro.domain
 
-import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+/** Single recognized word token with timestamps and confidence from Vosk. */
+data class RecognizedWord(
+    val word: String,
+    val start: Double,
+    val end: Double,
+    val conf: Float,
+)
+
+/** Structured transcription result passed from Android's Vosk parser into the pure domain gate. */
+data class RecognitionSummary(
+    val text: String,
+    val words: List<RecognizedWord> = emptyList(),
+)
 
 /** Result of evaluating a Stage-2 acoustic & open-vocabulary wake-word candidate. */
 sealed class WakeDecision {
@@ -15,7 +28,7 @@ sealed class WakeDecision {
 }
 
 /**
- * Pure Kotlin 2-stage noise-robust wake-word gate mirroring Desktop Astro's calibrated logic:
+ * Pure Kotlin 2-stage noise-robust wake-word gate (zero Android / org.json dependencies):
  * - Rolling 40-frame 15th-percentile ambient noise floor
  * - 16-frame peak RMS window matching Vosk endpoint lag
  * - Iterative radix-2 FFT spectral energy gate in human voice band (120-3800 Hz)
@@ -99,28 +112,27 @@ class WakeWordGate(
         return wakeWord in tokens
     }
 
-    fun stage1FinalConfidence(jsonText: String, peakRms: Float = peakRecentRms, floor: Float = noiseFloor): Float {
+    fun stage1FinalConfidence(
+        summary: RecognitionSummary,
+        peakRms: Float = peakRecentRms,
+        floor: Float = noiseFloor,
+    ): Float {
         if (peakRms < wakeRmsThreshold(floor)) return 0f
-        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return 0f
-        val words = root.optJSONArray("result")
-        if (words == null || words.length() == 0) {
-            return if (heardWakeWord(root.optString("text", ""))) 0.80f else 0f
+        val words = summary.words
+        if (words.isEmpty()) {
+            return if (heardWakeWord(summary.text)) 0.80f else 0f
         }
-        for (i in 0 until words.length()) {
-            val item = words.optJSONObject(i) ?: continue
-            val w = item.optString("word", "").trim().lowercase()
-            if (w != wakeWord) continue
-            val conf = item.optDouble("conf", 0.0).toFloat()
-            val hasPrefix = i > 0 &&
-                (words.optJSONObject(i - 1)?.optString("word", "")?.trim()?.lowercase() in WAKE_PREFIXES)
+        for ((i, item) in words.withIndex()) {
+            if (item.word.trim().lowercase() != wakeWord) continue
+            val hasPrefix = i > 0 && words[i - 1].word.trim().lowercase() in WAKE_PREFIXES
             val minConf = if (hasPrefix) 0.55f else 0.68f
-            if (conf >= minConf) return conf
+            if (item.conf >= minConf) return item.conf
         }
         return 0f
     }
 
     fun evaluateStage2(
-        openResultJson: String,
+        summary: RecognitionSummary,
         samples: ShortArray,
         requirePrefix: Boolean,
         s1Conf: Float,
@@ -139,52 +151,42 @@ class WakeWordGate(
             return WakeDecision.Rejected("non_speech_band:${"%.2f".format(bandRatio)}", peakRms, floor)
         }
 
-        val root = runCatching { JSONObject(openResultJson) }.getOrNull()
-            ?: return WakeDecision.Rejected("bad_json", peakRms, floor)
-        val fullText = root.optString("text", "").trim()
-        val words = root.optJSONArray("result")
-        val wordList = mutableListOf<String>()
+        val fullText = summary.text.trim()
+        val words = summary.words
+        val wordList = words.map { it.word.trim().lowercase() }.filter { it.isNotEmpty() }
 
-        if (words != null) {
-            for (i in 0 until words.length()) {
-                val w = words.optJSONObject(i)?.optString("word", "")?.trim()?.lowercase().orEmpty()
-                if (w.isNotEmpty()) wordList.add(w)
+        for ((i, item) in words.withIndex()) {
+            val word = item.word.trim().lowercase()
+            if (word != wakeWord && word != "${wakeWord}s") continue
+            val dur = item.end - item.start
+            if (dur < 0.12 || dur > 1.40) continue
+
+            var hasPrefix = false
+            if (i > 0) {
+                val prev = words[i - 1]
+                val prevWord = prev.word.trim().lowercase()
+                val gap = item.start - prev.end
+                if (prevWord in WAKE_PREFIXES && gap in -0.1..0.55) {
+                    hasPrefix = true
+                }
             }
-            for (i in 0 until words.length()) {
-                val item = words.optJSONObject(i) ?: continue
-                val word = item.optString("word", "").trim().lowercase()
-                if (word != wakeWord && word != "${wakeWord}s") continue
-                val conf = item.optDouble("conf", 0.0).toFloat()
-                val dur = item.optDouble("end", 0.0) - item.optDouble("start", 0.0)
-                if (dur < 0.12 || dur > 1.40) continue
+            if (requirePrefix && !hasPrefix) continue
 
-                var hasPrefix = false
-                if (i > 0) {
-                    val prev = words.optJSONObject(i - 1)
-                    val prevWord = prev?.optString("word", "")?.trim()?.lowercase().orEmpty()
-                    val gap = item.optDouble("start", 0.0) - (prev?.optDouble("end", 0.0) ?: 0.0)
-                    if (prevWord in WAKE_PREFIXES && gap in -0.1..0.55) {
-                        hasPrefix = true
-                    }
-                }
-                if (requirePrefix && !hasPrefix) continue
-
-                if (conf >= 0.35f) {
-                    return WakeDecision.Confirmed(
-                        "$fullText (conf=${"%.2f".format(conf)}, band=${"%.2f".format(bandRatio)})",
-                        peakRms,
-                        floor,
-                    )
-                }
-                if (!requirePrefix && wakeWord == "astro" && s1Conf >= 0.88f) {
-                    return WakeDecision.Confirmed(
-                        "$fullText (s1_rescue=${"%.2f".format(s1Conf)})",
-                        peakRms,
-                        floor,
-                    )
-                }
-                return WakeDecision.Rejected("low_conf:$fullText:${"%.2f".format(conf)}", peakRms, floor)
+            if (item.conf >= 0.35f) {
+                return WakeDecision.Confirmed(
+                    "$fullText (conf=${"%.2f".format(item.conf)}, band=${"%.2f".format(bandRatio)})",
+                    peakRms,
+                    floor,
+                )
             }
+            if (!requirePrefix && wakeWord == "astro" && s1Conf >= 0.88f) {
+                return WakeDecision.Confirmed(
+                    "$fullText (s1_rescue=${"%.2f".format(s1Conf)})",
+                    peakRms,
+                    floor,
+                )
+            }
+            return WakeDecision.Rejected("low_conf:$fullText:${"%.2f".format(item.conf)}", peakRms, floor)
         }
 
         if (!requirePrefix && wakeWord == "astro" && s1Conf >= 0.88f && wordList.size <= 2) {
@@ -239,7 +241,6 @@ class WakeWordGate(
 
     fun speechBandRatio(samples: ShortArray, sr: Int = sampleRate): Float {
         if (samples.size < 320) return 0f
-        // Downsample or window up to 4096 samples around loudest region for fast O(N log N) FFT
         val fftSize = 2048
         val window = FloatArray(fftSize)
         val start = max(0, (samples.size - fftSize) / 2)

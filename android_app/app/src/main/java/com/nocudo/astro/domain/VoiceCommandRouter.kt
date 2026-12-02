@@ -223,14 +223,14 @@ object VoiceCommandRouter {
 
         val inApp = IN_APP_PLAY_REGEX.matchEntire(normClean)
         if (inApp != null) {
-            searchRaw = extractOriginalSegment(clean, inApp.groupValues[1], searchPart = true)
+            searchRaw = extractOriginalAfterVerb(clean, inApp.groupValues[1], isInApp = true)
             appRaw = inApp.groupValues[2].replace(Regex("""^(?:el|la|los|las)\s+"""), "").trim()
             if (GENERIC_MUSIC_REGEX.matches(normalize(searchRaw))) searchRaw = ""
         } else {
             val openPlay = OPEN_AND_PLAY_REGEX.matchEntire(normClean)
             if (openPlay != null) {
                 appRaw = openPlay.groupValues[1].replace(Regex("""^(?:el|la)\s+"""), "").trim()
-                searchRaw = openPlay.groupValues[2].trim()
+                searchRaw = extractOriginalAfterVerb(clean, openPlay.groupValues[2], isInApp = false)
                 if (GENERIC_MUSIC_REGEX.matches(normalize(searchRaw))) searchRaw = ""
             } else if (GENERIC_MUSIC_CMD_REGEX.matches(normClean)) {
                 appRaw = "youtube music"
@@ -254,12 +254,12 @@ object VoiceCommandRouter {
         return null
     }
 
-    private fun extractOriginalSegment(clean: String, fallbackNorm: String, searchPart: Boolean): String {
-        if (!searchPart) return fallbackNorm
-        val m = Regex(
-            """^(?:pon|pone|ponme|reproduce|busca|buscar|escucha|escuchar)\s+(.+?)\s+en\s+.+$""",
-            RegexOption.IGNORE_CASE,
-        ).matchEntire(clean)
-        return m?.groupValues?.get(1)?.trim() ?: fallbackNorm
+    private fun extractOriginalAfterVerb(clean: String, fallbackNorm: String, isInApp: Boolean): String {
+        val pattern = if (isInApp) {
+            Regex("""^(?:pon|pone|ponme|reproduce|busca|buscar|escucha|escuchar)\s+(.+?)\s+en\s+.+$""", RegexOption.IGNORE_CASE)
+        } else {
+            Regex("""^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+.+?\s+y\s+(?:pon|pone|reproduce|busca)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        }
+        return pattern.matchEntire(clean)?.groupValues?.get(1)?.trim() ?: fallbackNorm
     }
 }

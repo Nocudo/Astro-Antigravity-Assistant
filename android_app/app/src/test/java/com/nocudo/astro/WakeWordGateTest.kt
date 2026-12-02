@@ -21,14 +21,13 @@ class WakeWordGateTest {
         val quietFloor = gate.noiseFloor
         assertTrue("Expected floor <= 0.020, got $quietFloor", quietFloor <= 0.020f)
 
-        // Loud 3-frame speech burst should not spike the 15th-percentile floor
         repeat(3) { gate.pushFrame(sineTone(440.0, 0.25)) }
         assertTrue("Expected floor to remain stable, got ${gate.noiseFloor}", gate.noiseFloor < 0.025f)
         assertTrue("Expected 1.6s peak ring to hold loud burst", gate.peakRecentRms > 0.15f)
     }
 
     @Test
-    fun `spectral speech band ratio accepts 440Hz voice and rejects 80Hz hum and white noise`() {
+    fun `spectral speech band ratio accepts 440Hz voice and rejects 80Hz hum`() {
         val gate = WakeWordGate()
         val voiceTone = sineTone(440.0, 0.12, 3200)
         val humTone = sineTone(80.0, 0.20, 3200)
@@ -37,8 +36,6 @@ class WakeWordGateTest {
 
         assertTrue(gate.speechBandRatio(voiceTone) > 0.85f)
         assertTrue(gate.speechBandRatio(humTone) < 0.15f)
-        // White noise energy is flat across 0-8000Hz: speech band (120-3800Hz) is around 46%,
-        // still let Stage-2 verify a concrete white noise vs low-freq reject and low-band hum rejection
         assertTrue(gate.speechBandRatio(whiteNoise) < 0.60f)
     }
 
@@ -56,32 +53,34 @@ class WakeWordGateTest {
         val gate = WakeWordGate()
         val samples = sineTone(440.0, 0.10, 4800)
 
-        val validOpen = """
-            {"result":[{"word":"astro","start":0.10,"end":0.55,"conf":0.92}],"text":"astro"}
-        """.trimIndent()
+        val validOpen = RecognitionSummary(
+            text = "astro",
+            words = listOf(RecognizedWord("astro", 0.10, 0.55, 0.92f)),
+        )
         assertTrue(gate.evaluateStage2(validOpen, samples, requirePrefix = false, s1Conf = 0.90f, floor = 0.01f) is WakeDecision.Confirmed)
 
         // Requires prefix when strict mode is active
         assertTrue(gate.evaluateStage2(validOpen, samples, requirePrefix = true, s1Conf = 0.90f, floor = 0.01f) is WakeDecision.Rejected)
 
-        val prefixedOpen = """
-            {"result":[
-              {"word":"oye","start":0.05,"end":0.25,"conf":0.95},
-              {"word":"astro","start":0.30,"end":0.70,"conf":0.85}
-            ],"text":"oye astro"}
-        """.trimIndent()
+        val prefixedOpen = RecognitionSummary(
+            text = "oye astro",
+            words = listOf(
+                RecognizedWord("oye", 0.05, 0.25, 0.95f),
+                RecognizedWord("astro", 0.30, 0.70, 0.85f),
+            ),
+        )
         assertTrue(gate.evaluateStage2(prefixedOpen, samples, requirePrefix = true, s1Conf = 0.90f, floor = 0.01f) is WakeDecision.Confirmed)
 
-        // Homophone rescue when Stage-1 strongly defeated decoys
-        val atrozOpen = """
-            {"result":[{"word":"atroz","start":0.10,"end":0.55,"conf":0.85}],"text":"atroz"}
-        """.trimIndent()
+        val atrozOpen = RecognitionSummary(
+            text = "atroz",
+            words = listOf(RecognizedWord("atroz", 0.10, 0.55, 0.85f)),
+        )
         assertTrue(gate.evaluateStage2(atrozOpen, samples, requirePrefix = false, s1Conf = 0.91f, floor = 0.01f) is WakeDecision.Confirmed)
 
-        // Unrelated room words must always be rejected
-        val decoyOpen = """
-            {"result":[{"word":"patrón","start":0.10,"end":0.55,"conf":0.95}],"text":"patrón"}
-        """.trimIndent()
+        val decoyOpen = RecognitionSummary(
+            text = "patrón",
+            words = listOf(RecognizedWord("patrón", 0.10, 0.55, 0.95f)),
+        )
         val res = gate.evaluateStage2(decoyOpen, samples, requirePrefix = false, s1Conf = 0.95f, floor = 0.01f)
         assertTrue(res is WakeDecision.Rejected)
         assertEquals("no_wake_in_open:patrón", (res as WakeDecision.Rejected).reason)

@@ -25,6 +25,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.nocudo.astro.R
 import com.nocudo.astro.data.AstroPrefs
+import com.nocudo.astro.domain.RecognitionSummary
+import com.nocudo.astro.domain.RecognizedWord
 import com.nocudo.astro.domain.TargetNode
 import com.nocudo.astro.domain.VoiceCommand
 import com.nocudo.astro.domain.VoiceCommandRouter
@@ -249,6 +251,25 @@ class AstroWakeService : Service() {
         return am.mode == AudioManager.MODE_NORMAL && !activelyCapturing.get()
     }
 
+    private fun parseRecognitionJson(rawJson: String): RecognitionSummary {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return RecognitionSummary("")
+        val text = root.optString("text", "").trim()
+        val arr = root.optJSONArray("result") ?: return RecognitionSummary(text)
+        val list = ArrayList<RecognizedWord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            list.add(
+                RecognizedWord(
+                    word = item.optString("word", "").trim(),
+                    start = item.optDouble("start", 0.0),
+                    end = item.optDouble("end", 0.0),
+                    conf = item.optDouble("conf", 0.0).toFloat(),
+                ),
+            )
+        }
+        return RecognitionSummary(text, list)
+    }
+
     private fun runWakeLoop(model: Model) {
         val gate = WakeWordGate("astro", 16000, 1600)
         var lastPrefix = prefs.requirePrefix
@@ -306,7 +327,7 @@ class AstroWakeService : Service() {
 
                 if (stage1.acceptWaveForm(frame, frame.size)) {
                     val resJson = stage1.result
-                    s1Conf = gate.stage1FinalConfidence(resJson)
+                    s1Conf = gate.stage1FinalConfidence(parseRecognitionJson(resJson))
                     if (s1Conf > 0f) {
                         candidate = true
                         fromFinal = true
@@ -336,7 +357,8 @@ class AstroWakeService : Service() {
                 val normalized = gate.normalizeForOpenVocab(ring)
                 openRec.reset()
                 openRec.acceptWaveForm(normalized, normalized.size)
-                val decision = gate.evaluateStage2(openRec.finalResult, ring, lastPrefix, s1Conf)
+                val openSummary = parseRecognitionJson(openRec.finalResult)
+                val decision = gate.evaluateStage2(openSummary, ring, lastPrefix, s1Conf)
 
                 when (decision) {
                     is WakeDecision.Confirmed -> {
