@@ -50,6 +50,7 @@ WAKE_DECOY_WORDS = (
     "este",
     "estos",
     "hasta",
+    "hazlo",
     "hacia",
     "así",
     "aquí",
@@ -386,8 +387,16 @@ class WakeWordAssistant:
         return self._wake_word in words
 
     @staticmethod
+    def _wake_rms_thresh(noise_floor: float) -> float:
+        return max(0.012, noise_floor * 1.45 + 0.005)
+
+    @staticmethod
+    def _cmd_speech_thresh(noise_floor: float) -> float:
+        return max(0.012, min(0.048, noise_floor * 1.35 + 0.005))
+
+    @staticmethod
     def _speech_band_ratio(samples: np.ndarray, sample_rate: int = 16000) -> float:
-        """Measure share of acoustic energy in the human speech band (300-3400 Hz)."""
+        """Measure share of acoustic energy in the human speech band (120-3800 Hz)."""
         if samples.size < 320:
             return 0.0
         f = samples.astype(np.float32) / 32768.0
@@ -400,7 +409,7 @@ class WakeWordAssistant:
         total = float(np.sum(spec))
         if total <= 1e-12:
             return 0.0
-        band_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+        band_mask = (freqs >= 120.0) & (freqs <= 3800.0)
         return float(np.sum(spec[band_mask])) / total
 
     @staticmethod
@@ -426,11 +435,11 @@ class WakeWordAssistant:
             return False, "too_short"
 
         peak_rms = self._peak_frame_rms(samples, self.BLOCKSIZE)
-        if peak_rms < max(0.018, noise_floor * 2.3):
+        if peak_rms < self._wake_rms_thresh(noise_floor):
             return False, f"low_rms:{peak_rms:.4f}"
 
         band_ratio = self._speech_band_ratio(samples, self.SAMPLE_RATE)
-        if band_ratio < 0.45:
+        if band_ratio < 0.35:
             return False, f"non_speech_band:{band_ratio:.2f}"
 
         open_rec.Reset()
@@ -447,7 +456,7 @@ class WakeWordAssistant:
                 continue
             conf = float(item.get("conf") or 0.0)
             dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
-            if dur < 0.16 or dur > 1.35:
+            if dur < 0.12 or dur > 1.40:
                 continue
 
             has_prefix = False
@@ -461,7 +470,7 @@ class WakeWordAssistant:
             if require_prefix and not has_prefix:
                 continue
 
-            min_conf = 0.65 if has_prefix else 0.72
+            min_conf = 0.45 if has_prefix else 0.55
             if conf >= min_conf:
                 return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
             return False, f"low_conf:{full_text}:{conf:.2f}"
@@ -469,7 +478,7 @@ class WakeWordAssistant:
         return False, f"no_wake_in_open:{full_text}"
 
     def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> bool:
-        if peak_rms < max(0.018, noise_floor * 2.3):
+        if peak_rms < self._wake_rms_thresh(noise_floor):
             return False
         words = res.get("result") or []
         if not words:
@@ -481,7 +490,7 @@ class WakeWordAssistant:
                 continue
             conf = float(item.get("conf") or 0.0)
             has_prefix = idx > 0 and str(words[idx - 1].get("word") or "").strip().lower() in WAKE_PREFIXES
-            if conf >= (0.72 if has_prefix else 0.85):
+            if conf >= (0.55 if has_prefix else 0.68):
                 return True
         return False
 
@@ -563,21 +572,21 @@ class WakeWordAssistant:
             now = time.time()
             rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 32768.0
             ambient_rms.append(rms)
-            if len(ambient_rms) > 30:  # ~3s rolling window adapts cleanly to music & fans
+            if len(ambient_rms) > 40:  # ~4s rolling window tracks quiet troughs reliably even during speech/music
                 ambient_rms.pop(0)
             if len(ambient_rms) >= 5:
-                noise_floor = max(0.006, min(0.12, float(np.percentile(ambient_rms, 25))))
+                noise_floor = max(0.005, min(0.045, float(np.percentile(ambient_rms, 15))))
             else:
-                noise_floor = max(0.006, 0.9 * noise_floor + 0.1 * rms)
+                noise_floor = max(0.005, min(0.045, 0.9 * noise_floor + 0.1 * rms))
 
             recent_rms.append(rms)
-            if len(recent_rms) > 4:
+            if len(recent_rms) > 16:  # 1.6s rolling peak matches Vosk endpoint lag & wake_ring
                 recent_rms.pop(0)
             peak_recent_rms = max(recent_rms) if recent_rms else rms
 
             flat = chunk.reshape(-1)
             wake_ring.append(flat)
-            if len(wake_ring) > 14:  # ~1.4s rolling audio for Stage-2 open-vocab check
+            if len(wake_ring) > 16:  # ~1.6s rolling audio for Stage-2 open-vocab check
                 wake_ring.pop(0)
 
             if now < self._mute_until:
@@ -586,19 +595,22 @@ class WakeWordAssistant:
 
             pcm_bytes = chunk.tobytes()
             candidate = False
+            from_final = False
+            partial_thresh = max(0.014, noise_floor * 1.55 + 0.005)
             if wake_rec.AcceptWaveform(pcm_bytes):
                 res = json.loads(wake_rec.Result() or "{}")
                 if self._stage1_final_hit(res, peak_recent_rms, noise_floor):
                     candidate = True
+                    from_final = True
                 partial_wake_hits = 0
             else:
                 partial = json.loads(wake_rec.PartialResult() or "{}")
                 ptext = partial.get("partial", "")
-                if self._heard_wake_word(ptext) and peak_recent_rms >= max(0.020, noise_floor * 2.5):
+                if self._heard_wake_word(ptext) and peak_recent_rms >= partial_thresh:
                     pwords = ptext.strip().lower().split()
                     has_prefix = len(pwords) >= 2 and any(p in WAKE_PREFIXES for p in pwords)
                     partial_wake_hits += 1
-                    if (has_prefix and partial_wake_hits >= 2) or partial_wake_hits >= 3:
+                    if has_prefix or partial_wake_hits >= 2:
                         candidate = True
                 else:
                     partial_wake_hits = 0
@@ -617,8 +629,9 @@ class WakeWordAssistant:
                 require_prefix=req_prefix,
             )
             if not ok_wake:
-                LOG.debug("Wake false-trigger rejected (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
-                wake_rec.Reset()
+                if from_final:
+                    LOG.info("Wake rejected (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
+                    wake_rec.Reset()
                 continue
 
             LOG.info("Wake confirmed (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
@@ -644,7 +657,7 @@ class WakeWordAssistant:
                 except queue.Empty:
                     break
 
-            speech_thresh = max(0.018, min(0.10, noise_floor * 2.8))
+            speech_thresh = self._cmd_speech_thresh(noise_floor)
             cmd_chunks: list[np.ndarray] = []
 
             # Brief 90ms window after chime: discard quiet frames, preserve immediate continuous speech!
