@@ -319,7 +319,7 @@ class WakeWordAssistant:
 
         wake_rec = self._build_wake_recognizer()
         noise_floor = 0.008
-        pre_roll: list[np.ndarray] = []
+        recent_rms: list[float] = []
         partial_wake_hits = 0
 
         while not self._stop_event.is_set() and self._enabled:
@@ -345,9 +345,11 @@ class WakeWordAssistant:
             if rms < noise_floor * 2.2:
                 noise_floor = 0.96 * noise_floor + 0.04 * rms
 
-            pre_roll.append(chunk)
-            if len(pre_roll) > 4:  # 400ms pre-speech ring buffer
-                pre_roll.pop(0)
+            recent_rms.append(rms)
+            if len(recent_rms) > 4:
+                recent_rms.pop(0)
+            peak_recent_rms = max(recent_rms) if recent_rms else rms
+            wake_energy_ok = peak_recent_rms >= max(0.014, noise_floor * 2.1)
 
             if now < self._mute_until:
                 partial_wake_hits = 0
@@ -357,18 +359,18 @@ class WakeWordAssistant:
             triggered = False
             if wake_rec.AcceptWaveform(pcm_bytes):
                 res = json.loads(wake_rec.Result() or "{}")
-                if self._heard_wake_word(res.get("text", "")):
+                if self._heard_wake_word(res.get("text", "")) and wake_energy_ok:
                     triggered = True
                 partial_wake_hits = 0
             else:
                 partial = json.loads(wake_rec.PartialResult() or "{}")
                 ptext = partial.get("partial", "")
-                if self._heard_wake_word(ptext):
+                if self._heard_wake_word(ptext) and wake_energy_ok:
                     # Two-word wake phrase ("oye astro", "hey astro") triggers on 1st hit;
-                    # bare "astro" requires 2 consecutive partial frames or clear energy above noise floor
+                    # bare "astro" requires 2 consecutive partial frames above energy threshold
                     if len(ptext.strip().split()) >= 2:
                         triggered = True
-                    elif rms >= max(0.010, noise_floor * 1.8):
+                    else:
                         partial_wake_hits += 1
                         if partial_wake_hits >= 2:
                             triggered = True
@@ -393,18 +395,29 @@ class WakeWordAssistant:
                 except Exception:
                     pass
 
-            # Brief chime-tail skip + flush queued wake audio
-            chime_skip_until = time.time() + 0.28
-            while time.time() < chime_skip_until and not self._stop_event.is_set():
+            # Drain only pre-trigger frames queued before wake; do NOT prepend pre_roll (avoids "-tro" tail bleed)
+            while not self._audio_queue.empty():
                 try:
-                    self._audio_queue.get(timeout=0.08)
+                    self._audio_queue.get_nowait()
                 except queue.Empty:
-                    pass
+                    break
 
-            speech_thresh = max(0.014, min(0.08, noise_floor * 2.8))
-            cmd_chunks: list[np.ndarray] = list(pre_roll[-2:])
-            speech_started = False
-            consecutive_loud = 0
+            speech_thresh = max(0.014, min(0.08, noise_floor * 2.6))
+            cmd_chunks: list[np.ndarray] = []
+
+            # Brief 90ms window after chime: discard quiet frames, preserve immediate continuous speech!
+            time.sleep(0.09)
+            while not self._audio_queue.empty():
+                try:
+                    post_chunk = self._audio_queue.get_nowait()
+                except queue.Empty:
+                    break
+                post_rms = float(np.sqrt(np.mean(post_chunk.astype(np.float32) ** 2))) / 32768.0
+                if post_rms >= speech_thresh or cmd_chunks:
+                    cmd_chunks.append(post_chunk)
+
+            speech_started = len(cmd_chunks) >= 2
+            consecutive_loud = len(cmd_chunks)
             listen_start = time.time()
             last_voice_ts = listen_start
 

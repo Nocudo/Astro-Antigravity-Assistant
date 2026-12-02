@@ -23,6 +23,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wake_word": "astro",
     "tts_enabled": True,
     "wake_auto_send": True,
+    "wake_new_conversation": True,
     "include_cli_conversations": False,
     "voice_language": "es-CO",
     "audio_device_index": None,

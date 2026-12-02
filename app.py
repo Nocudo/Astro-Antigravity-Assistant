@@ -701,9 +701,14 @@ class AssistantApp:
 
         if action == "new_chat":
             if not prompt:
-                self._play_wake_sound("sent")
-                open_conversation_in_antigravity("")
-                self.wake.set_transient_message("Listo para nuevo chat", 3.0)
+                res = open_conversation_in_antigravity("", new_conversation=True)
+                LOG.info("Astro bridge result (open new chat): %s", res)
+                if res.get("ok"):
+                    self._play_wake_sound("sent")
+                    self.wake.set_transient_message("Listo para nuevo chat en Antigravity", 3.0)
+                else:
+                    self._play_wake_sound("cancel")
+                    self.wake.set_transient_message(res.get("error") or "No pude abrir nuevo chat", 3.5)
                 return
             self._suppress_blur_until = time.time() + 1.4
             res = send_prompt_to_antigravity(
@@ -711,27 +716,32 @@ class AssistantApp:
                 new_conversation=True,
                 auto_send=bool(self.config.get("wake_auto_send", True)),
             )
-            if res.get("ok"):
+            LOG.info("Astro bridge result: %s", res)
+            if res.get("ok") and not res.get("fallback_clipboard"):
                 self._play_wake_sound("sent")
-                self.wake.set_transient_message(f"✓ Astro (nuevo chat): {prompt[:46]}", 4.0)
+                self.wake.set_transient_message(f"✓ Nueva conversación en Antigravity: {prompt[:40]}", 4.0)
             else:
                 self._play_wake_sound("cancel")
-                self.wake.set_transient_message(res.get("error") or "Error al enviar", 3.5)
+                self.wake.set_transient_message(res.get("error") or "No pude enviar el mensaje", 4.0)
+                self._speak_astro("No pude enviar el mensaje a Antigravity.")
             return
 
-        # Default: send_prompt
+        use_new_conv = False if action == "send_current" else bool(self.config.get("wake_new_conversation", True))
         self._suppress_blur_until = time.time() + 1.4
         res = send_prompt_to_antigravity(
             prompt=prompt,
-            new_conversation=False,
+            new_conversation=use_new_conv,
             auto_send=bool(self.config.get("wake_auto_send", True)),
         )
-        if res.get("ok"):
+        LOG.info("Astro bridge result: %s", res)
+        if res.get("ok") and not res.get("fallback_clipboard"):
             self._play_wake_sound("sent")
-            self.wake.set_transient_message(f"✓ Astro envió: {prompt[:48]}", 4.0)
+            prefix = "✓ Nueva conversación en Antigravity: " if res.get("new_conversation") else "✓ Enviado al chat: "
+            self.wake.set_transient_message(f"{prefix}{prompt[:42]}", 4.0)
         else:
             self._play_wake_sound("cancel")
-            self.wake.set_transient_message(res.get("error") or "Error al enviar", 3.5)
+            self.wake.set_transient_message(res.get("error") or "No pude enviar el mensaje", 4.0)
+            self._speak_astro("No pude enviar el mensaje a Antigravity.")
 
     # ==================== SYSTEM TRAY ====================
     def _start_tray(self) -> None:

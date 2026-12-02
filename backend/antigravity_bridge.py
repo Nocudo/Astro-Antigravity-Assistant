@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import logging
 import os
 import subprocess
 import threading
@@ -15,6 +16,8 @@ import psutil
 import win32clipboard
 import win32con
 import win32gui
+
+LOG = logging.getLogger("antigravity_assistant.bridge")
 
 ANTIGRAVITY_EXE = Path.home() / "AppData" / "Local" / "Programs" / "antigravity" / "Antigravity.exe"
 
@@ -140,6 +143,9 @@ def find_antigravity_window() -> int | None:
         user32.GetClassNameW(hwnd, cls, 128)
         if cls.value != "Chrome_WidgetWin_1":
             return True
+        if user32.IsIconic(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+            candidates.append((100_000, hwnd))
+            return True
         rect = wt.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         w = rect.right - rect.left
@@ -182,8 +188,10 @@ def focus_hwnd(hwnd: int) -> bool:
     """Bring an existing desktop window cleanly to foreground on Windows 11."""
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    was_iconic = False
     try:
-        if user32.IsIconic(hwnd):
+        was_iconic = bool(user32.IsIconic(hwnd))
+        if was_iconic:
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         else:
             user32.ShowWindow(hwnd, 5)  # SW_SHOW
@@ -207,10 +215,14 @@ def focus_hwnd(hwnd: int) -> bool:
                 user32.AttachThreadInput(cur_tid, tgt_tid, False)
             if attached_fg:
                 user32.AttachThreadInput(cur_tid, fg_tid, False)
+        if was_iconic:
+            time.sleep(0.30)
         return True
     except Exception:
         try:
             win32gui.SetForegroundWindow(hwnd)
+            if was_iconic:
+                time.sleep(0.30)
             return True
         except Exception:
             return False
@@ -275,20 +287,80 @@ def _find_sidebar_item(win: Any, text_match: str, win_rect: tuple[int, int, int,
 
 
 def _find_new_convo_button(win: Any, win_rect: tuple[int, int, int, int]) -> Any | None:
-    w_left, _w_top, w_right, _w_bottom = win_rect
+    w_left, w_top, w_right, _w_bottom = win_rect
     sidebar_max_x = w_left + int((w_right - w_left) * 0.42)
     keywords = ("new conversation", "nueva conversación", "new chat", "nuevo chat")
     try:
         btns = win.descendants(control_type="Button")
     except Exception:
         return None
+    best = None
+    best_score = -1
     for b in btns:
         try:
             name = (b.window_text() or "").strip().lower()
-            if any(k in name for k in keywords):
-                r = b.rectangle()
-                if r.width() > 0 and r.left <= sidebar_max_x:
-                    return b
+            if not name or not any(k in name for k in keywords):
+                continue
+            r = b.rectangle()
+            if r.width() <= 0 or r.height() <= 0:
+                continue
+            score = 50
+            if name in keywords:
+                score += 30
+            if r.left <= sidebar_max_x:
+                score += 20
+            if r.top <= w_top + 160:
+                score += 20
+            if score > best_score:
+                best_score = score
+                best = b
+        except Exception:
+            continue
+    return best
+
+
+def _element_has_value_pattern(el: Any) -> bool:
+    try:
+        _ = el.iface_value
+        return True
+    except Exception:
+        return False
+
+
+def _collect_placeholder_text(el: Any) -> str:
+    parts: list[str] = []
+    try:
+        children = el.descendants(control_type="Text")
+    except Exception:
+        return ""
+    for ch in children[:5]:
+        try:
+            txt = (ch.window_text() or "").strip()
+            if txt:
+                parts.append(txt.lower())
+        except Exception:
+            continue
+    return " ".join(parts)
+
+
+def _find_send_button(win: Any, chat_rect: Any) -> Any | None:
+    keywords = ("send", "enviar", "submit")
+    try:
+        btns = win.descendants(control_type="Button")
+    except Exception:
+        return None
+    for b in btns:
+        try:
+            if not b.is_enabled():
+                continue
+            name = (b.window_text() or "").strip().lower()
+            if not any(k in name for k in keywords):
+                continue
+            r = b.rectangle()
+            if r.width() <= 0 or r.height() <= 0:
+                continue
+            if r.top >= chat_rect.top - 10 and r.bottom <= chat_rect.bottom + 80 and r.left >= chat_rect.left:
+                return b
         except Exception:
             continue
     return None
@@ -301,6 +373,9 @@ def _find_chat_input(win: Any, win_rect: tuple[int, int, int, int]) -> Any | Non
     w_h = max(1, w_bottom - w_top)
 
     positive_hints = (
+        "ask anything",
+        "@ to mention",
+        "/ for actions",
         "ask",
         "message",
         "prompt",
@@ -316,12 +391,24 @@ def _find_chat_input(win: Any, win_rect: tuple[int, int, int, int]) -> Any | Non
         "mensaje",
         "instruc",
     )
-    negative_hints = ("search", "buscar", "filter", "filtrar", "find", "url", "address")
+    negative_hints = (
+        "search",
+        "buscar",
+        "filter",
+        "filtrar",
+        "find",
+        "url",
+        "address",
+        "select model",
+        "permissions",
+    )
+    composer_classes = ("cursor-text", "prosemirror", "lexical", "monaco", "composer", "chat-input")
+    type_base_scores = {"ComboBox": 35, "Edit": 25, "Document": 10}
 
     best = None
     best_score = -999
 
-    for ctype in ("Edit", "Document"):
+    for ctype in ("ComboBox", "Edit", "Document"):
         try:
             elems = win.descendants(control_type=ctype)
         except Exception:
@@ -333,55 +420,69 @@ def _find_chat_input(win: Any, win_rect: tuple[int, int, int, int]) -> Any | Non
                 r = el.rectangle()
                 ew = r.width()
                 eh = r.height()
-                if ew < 120 or eh < 18:
+                if ew < 180 or eh < 20 or eh > 360:
                     continue
                 # Skip the outer full-window Chromium document container
                 if ew > w_w * 0.94 and eh > w_h * 0.85:
                     continue
+                # Must lie inside the visible Antigravity window and right of the sidebar rail
+                if r.left < w_left + 120 or r.right > w_right + 20 or r.top < w_top + 40 or r.bottom > w_bottom + 20:
+                    continue
 
                 name = (el.window_text() or "").lower()
-                try:
-                    help_text = (el.element_info.control_id or "")
-                except Exception:
-                    help_text = ""
-                meta = f"{name} {help_text}".lower()
+                cls = (getattr(el.element_info, "class_name", "") or "").lower()
+                aid = (getattr(el.element_info, "automation_id", "") or "").lower()
+                has_val = _element_has_value_pattern(el)
+                placeholder = _collect_placeholder_text(el)
+                meta = f"{name} {cls} {aid} {placeholder}".strip()
 
-                score = 20 if ctype == "Edit" else 10
+                score = type_base_scores[ctype]
+                if any(c in cls for c in composer_classes):
+                    score += 65
                 if any(h in meta for h in positive_hints):
                     score += 55
                 if any(h in meta for h in negative_hints):
-                    score -= 90
-                # Chat box is typically in the lower half & right of sidebar
-                if r.bottom >= w_top + int(w_h * 0.55):
-                    score += 45
-                if r.left >= w_left + 150:
+                    score -= 120
+                if has_val:
+                    score += 25
+                if r.bottom >= w_top + int(w_h * 0.40):
                     score += 20
-                if 24 <= eh <= 260:
-                    score += 15
+
                 if score > best_score:
                     best_score = score
                     best = el
             except Exception:
                 continue
 
-    return best if best_score >= 30 else None
+    return best if best_score >= 50 else None
 
 
-def open_conversation_in_antigravity(title: str = "") -> dict[str, Any]:
-    """Bring Antigravity Desktop App to front and select the specified conversation if found."""
+def open_conversation_in_antigravity(title: str = "", new_conversation: bool = False) -> dict[str, Any]:
+    """Bring Antigravity Desktop App to front and select the specified conversation or open a new one."""
     hwnd = ensure_antigravity_window(launch_if_closed=True)
     if not hwnd:
         return {"ok": False, "error": "No se encontró Antigravity Desktop instalado o abierto."}
 
     focus_hwnd(hwnd)
-    if not title:
+    if not title and not new_conversation:
         return {"ok": True, "matched": False, "message": "Antigravity enfocado"}
 
-    time.sleep(0.15)
+    time.sleep(0.18)
     try:
         win = _connect_uia_window(hwnd)
         wr = win.rectangle()
         win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+        if new_conversation:
+            btn = _find_new_convo_button(win, win_rect)
+            if btn is None:
+                time.sleep(0.25)
+                btn = _find_new_convo_button(win, win_rect)
+            if btn is not None:
+                br = btn.rectangle()
+                _click_screen_point((br.left + br.right) // 2, (br.top + br.bottom) // 2)
+                return {"ok": True, "matched": True, "new_conversation": True, "message": "Nueva conversación abierta en Antigravity"}
+            return {"ok": False, "error": "No encontré el botón de Nueva conversación en Antigravity."}
+
         item = _find_sidebar_item(win, title, win_rect)
         if item is None:
             time.sleep(0.22)
@@ -390,8 +491,8 @@ def open_conversation_in_antigravity(title: str = "") -> dict[str, Any]:
             r = item.rectangle()
             _click_screen_point((r.left + r.right) // 2, (r.top + r.bottom) // 2)
             return {"ok": True, "matched": True, "message": f"Abierta en Antigravity: {title[:45]}"}
-    except Exception:
-        pass
+    except Exception as exc:
+        LOG.warning("open_conversation_in_antigravity UIA error: %s", exc)
     return {"ok": True, "matched": False, "message": "Antigravity enfocado"}
 
 
@@ -415,6 +516,8 @@ def send_prompt_to_antigravity(
     time.sleep(0.18)
 
     chat_input = None
+    new_convo_clicked = False
+    win = None
     try:
         win = _connect_uia_window(hwnd)
         wr = win.rectangle()
@@ -423,12 +526,16 @@ def send_prompt_to_antigravity(
         if new_conversation:
             btn = _find_new_convo_button(win, win_rect)
             if btn is None:
-                time.sleep(0.22)
+                time.sleep(0.25)
                 btn = _find_new_convo_button(win, win_rect)
             if btn is not None:
                 br = btn.rectangle()
                 _click_screen_point((br.left + br.right) // 2, (br.top + br.bottom) // 2)
-                time.sleep(0.28)
+                new_convo_clicked = True
+                time.sleep(0.35)
+                wr = win.rectangle()
+                win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+            LOG.info("Antigravity bridge new_convo_clicked=%s", new_convo_clicked)
         elif target_title:
             item = _find_sidebar_item(win, target_title, win_rect)
             if item is None:
@@ -437,14 +544,16 @@ def send_prompt_to_antigravity(
             if item is not None:
                 ir = item.rectangle()
                 _click_screen_point((ir.left + ir.right) // 2, (ir.top + ir.bottom) // 2)
-                time.sleep(0.28)
+                time.sleep(0.30)
 
-        chat_input = _find_chat_input(win, win_rect)
-        if chat_input is None:
-            # First UIA call wakes Electron Chromium accessibility tree; retry once cleanly
-            time.sleep(0.25)
+        for attempt in range(5):
             chat_input = _find_chat_input(win, win_rect)
-    except Exception:
+            if chat_input is not None:
+                break
+            if attempt < 4:
+                time.sleep(0.25)
+    except Exception as exc:
+        LOG.warning("Antigravity UIA lookup error: %s", exc)
         chat_input = None
 
     if not _set_clipboard_text(clean_prompt):
@@ -454,32 +563,53 @@ def send_prompt_to_antigravity(
         try:
             r = chat_input.rectangle()
             _click_screen_point((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-            time.sleep(0.08)
+            time.sleep(0.10)
             _send_key_combo(VK_CONTROL, VK_V)
             if auto_send:
-                time.sleep(0.12)
+                time.sleep(0.15)
                 _send_key_combo(VK_RETURN)
+                time.sleep(0.18)
+                try:
+                    cur_val = str(chat_input.iface_value.CurrentValue or "").strip()
+                    if cur_val and clean_prompt[:20] in cur_val:
+                        send_btn = _find_send_button(win, r) if win is not None else None
+                        if send_btn is not None:
+                            sr = send_btn.rectangle()
+                            _click_screen_point((sr.left + sr.right) // 2, (sr.top + sr.bottom) // 2)
+                        else:
+                            _send_key_combo(VK_RETURN)
+                except Exception:
+                    pass
 
             # Restore previous user clipboard gently in background
             if prev_clip is not None:
                 def _restore() -> None:
-                    time.sleep(0.45)
+                    time.sleep(0.55)
                     _set_clipboard_text(prev_clip)
 
                 threading.Thread(target=_restore, daemon=True).start()
 
+            LOG.info(
+                "Antigravity bridge pasted=%s auto_send=%s new_conversation=%s",
+                True,
+                bool(auto_send),
+                bool(new_conversation and new_convo_clicked),
+            )
             return {
                 "ok": True,
                 "sent": bool(auto_send),
+                "new_conversation": bool(new_conversation and new_convo_clicked),
+                "fallback_clipboard": False,
                 "message": "Prompt enviado a Antigravity" if auto_send else "Prompt pegado en Antigravity",
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("Antigravity bridge injection error: %s", exc)
 
-    # Graceful fallback: Antigravity is focused and prompt is ready on clipboard
+    LOG.warning("Antigravity chat input not found; fell back to clipboard only (hwnd=%s)", hwnd)
     return {
-        "ok": True,
+        "ok": False,
         "sent": False,
+        "new_conversation": bool(new_conversation and new_convo_clicked),
         "fallback_clipboard": True,
-        "message": "Antigravity enfocado — prompt copiado al portapapeles (presiona Ctrl+V)",
+        "error": "No encontré el cuadro de chat de Antigravity (prompt copiado al portapapeles — presiona Ctrl+V).",
     }

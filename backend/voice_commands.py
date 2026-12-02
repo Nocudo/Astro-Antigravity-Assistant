@@ -38,7 +38,24 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
         return {"action": "cancel", "prompt": "", "target_hint": ""}
 
     # Reject accidental 1-2 word filler noises after a false wake trigger
-    filler_phrases = {"no", "no no", "si", "eh", "ah", "uh", "mmm", "ok", "ya", "aja", "hmm"}
+    filler_phrases = {
+        "no",
+        "no no",
+        "si",
+        "eh",
+        "ah",
+        "uh",
+        "mmm",
+        "ok",
+        "ya",
+        "aja",
+        "hmm",
+        "mas",
+        "y",
+        "el",
+        "la",
+        "de",
+    }
     if norm in filler_phrases or len(norm) < 2:
         return {"action": "cancel", "prompt": "", "target_hint": ""}
 
@@ -127,13 +144,22 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
         return {"action": "focus_antigravity", "prompt": "", "target_hint": ""}
 
     new_chat_match = re.match(
-        r"^(?:nuevo\s+chat|nueva\s+conversaci[oó]n|abrir\s+nuevo\s+chat|crea\s+un\s+nuevo\s+chat)[\s,.:;-]*(.*)$",
+        r"^(?:nuevo\s+chat|nueva\s+conversaci[oó]n|abrir\s+nuevo\s+chat|crea\s+(?:un\s+nuevo\s+chat|una\s+nueva\s+conversaci[oó]n)|inicia\s+un\s+nuevo\s+chat|empieza\s+un\s+chat)[\s,.:;-]*(.*)$",
         stripped,
         flags=re.IGNORECASE,
     )
     if new_chat_match:
         remainder = new_chat_match.group(1).strip()
         return {"action": "new_chat", "prompt": remainder, "target_hint": ""}
+
+    current_chat_match = re.match(
+        r"^(?:en\s+este\s+chat|en\s+esta\s+conversaci[oó]n|en\s+el\s+chat\s+actual|aqu[ií]|contin[uú]a)[\s,.:;-]+(.+)$",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    if current_chat_match:
+        remainder = current_chat_match.group(1).strip()
+        return {"action": "send_current", "prompt": remainder, "target_hint": ""}
 
     return {"action": "send_prompt", "prompt": stripped, "target_hint": ""}
 

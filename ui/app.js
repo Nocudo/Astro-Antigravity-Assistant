@@ -127,6 +127,7 @@
     $("setToast").checked = cfg.toast_enabled !== false;
     $("setSound").checked = sound;
     $("setWakeEnabled").checked = wakeOn;
+    $("setWakeNewConv").checked = cfg.wake_new_conversation !== false;
     $("setTtsEnabled").checked = ttsOn;
     $("setAutoVoiceSend").checked = Boolean(cfg.auto_send_after_voice);
     $("setVoiceLang").value = cfg.voice_language || "es-CO";
@@ -775,7 +776,7 @@
         autoResizeTextarea();
         showToast(res.message || "Enviado", res.fallback_clipboard ? "warn" : "ok");
       } else {
-        showToast((res && res.error) || "Error al enviar", "err");
+        showToast((res && res.error) || "Error al enviar", res && res.fallback_clipboard ? "warn" : "err");
       }
     } finally {
       $("sendPromptBtn").disabled = false;
@@ -1022,6 +1023,7 @@
     $("setToast").addEventListener("change", (e) => updateConfig({ toast_enabled: e.target.checked }));
     $("setSound").addEventListener("change", (e) => updateConfig({ sound_enabled: e.target.checked }));
     $("setWakeEnabled").addEventListener("change", (e) => updateConfig({ wake_word_enabled: e.target.checked }));
+    $("setWakeNewConv").addEventListener("change", (e) => updateConfig({ wake_new_conversation: e.target.checked }));
     $("setTtsEnabled").addEventListener("change", (e) => updateConfig({ tts_enabled: e.target.checked }));
     $("setAutoVoiceSend").addEventListener("change", (e) => updateConfig({ auto_send_after_voice: e.target.checked }));
     $("setVoiceLang").addEventListener("change", (e) => updateConfig({ voice_language: e.target.value }));
