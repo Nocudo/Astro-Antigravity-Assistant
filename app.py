@@ -1243,7 +1243,7 @@ def run_self_test() -> int:
     # Verify 60Hz hum filter, symmetric AGC, and quiet-speech wake verification
     import math
     import numpy as np
-    from backend.wake_assistant import _StreamingHighPassFilter, _normalize_wake_samples
+    from backend.wake_assistant import _StreamingHighPassFilter, _normalize_wake_samples, _stage1_stream_gain
 
     hpf = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=16000)
     t_idx = np.arange(3200, dtype=np.float32) / 16000.0
@@ -1264,14 +1264,24 @@ def run_self_test() -> int:
     quiet_in_rms = float(np.sqrt(np.mean((quiet_samples.astype(np.float32) / 32768.0) ** 2)))
     boosted = _normalize_wake_samples(quiet_samples, peak_rms=quiet_in_rms, noise_floor=0.004)
     boosted_rms = float(np.sqrt(np.mean((boosted.astype(np.float32) / 32768.0) ** 2)))
-    assert boosted_rms >= 0.11, f"Quiet clear speech must normalize to ~0.12 (in={quiet_in_rms:.4f}, out={boosted_rms:.4f})"
+    assert boosted_rms >= 0.11, f"Quiet clear speech must normalize to ~0.13 (in={quiet_in_rms:.4f}, out={boosted_rms:.4f})"
+
+    far_samples = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.020 * 32768.0).astype(np.int16)
+    far_in_rms = float(np.sqrt(np.mean((far_samples.astype(np.float32) / 32768.0) ** 2)))
+    far_boosted = _normalize_wake_samples(far_samples, peak_rms=far_in_rms, noise_floor=0.004)
+    far_boosted_rms = float(np.sqrt(np.mean((far_boosted.astype(np.float32) / 32768.0) ** 2)))
+    assert far_boosted_rms >= 0.10, f"Far-field 0.014 RMS wake speech must normalize >=0.10 (in={far_in_rms:.4f}, out={far_boosted_rms:.4f})"
+
+    quiet_room_gain = _stage1_stream_gain(noise_floor=0.0042, current_gain=2.4)
+    noisy_room_gain = _stage1_stream_gain(noise_floor=0.025, current_gain=1.0)
+    assert quiet_room_gain >= 2.2 and noisy_room_gain <= 1.05, f"Expected quiet boost and noisy backoff, got {quiet_room_gain}, {noisy_room_gain}"
 
     noise_only = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.006 * 32768.0).astype(np.int16)
     unboosted = _normalize_wake_samples(noise_only, peak_rms=0.008, noise_floor=0.006)
     unboosted_rms = float(np.sqrt(np.mean((unboosted.astype(np.float32) / 32768.0) ** 2)))
     assert unboosted_rms < 0.012, f"Sub-threshold ambient noise must never be amplified (got rms={unboosted_rms:.4f})"
 
-    assert wake_probe.WAKE_RING_CHUNKS >= 24, "wake_ring must retain >=2.4s so trailing words do not push wake off"
+    assert wake_probe.WAKE_RING_CHUNKS >= 30, "wake_ring must retain >=3.0s so far-field prefixes + trailing words fit"
     overdriven = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.50 * 32768.0).astype(np.int16)
     over_in_rms = float(np.sqrt(np.mean((overdriven.astype(np.float32) / 32768.0) ** 2)))
     attenuated = _normalize_wake_samples(overdriven, peak_rms=over_in_rms, noise_floor=0.01)
@@ -1282,27 +1292,38 @@ def run_self_test() -> int:
     assert wake_probe._match_wake_fallback(["ya", "dentro", "de", "poco"], "ya dentro de poco", 0.06, 0.004, 0.85, 0.90, True) is None
     assert wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.06, 0.004, 0.85, 0.85, False) is None
     assert wake_probe._match_wake_fallback(["maestro"], "maestro", 0.06, 0.004, 0.85, 0.95, True) is None
-    ok_fb = wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.06, 0.004, 0.85, 0.90, True)
+    assert wake_probe._match_wake_fallback(["hola"], "hola", 0.025, 0.004, 0.85, 0.85, True) is None
+    assert wake_probe._match_wake_fallback(["hola"], "hola", 0.025, 0.004, 0.85, 0.95, False) is None
+    assert wake_probe._match_wake_fallback(["hola", "como", "estas"], "hola como estas", 0.04, 0.004, 0.85, 0.99, True) is None
+    ok_fb = wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.020, 0.004, 0.85, 0.90, True)
     assert ok_fb is not None and ok_fb[0] is True
-    print("[OK] WakeWordAssistant 60Hz hum filter, symmetric AGC, ring budget, and fallback guards verified")
+    ok_prefix_fb = wake_probe._match_wake_fallback(["hola"], "hola", 0.020, 0.004, 0.85, 0.96, True)
+    assert ok_prefix_fb is not None and ok_prefix_fb[0] is True
+    ok_bare_fb = wake_probe._match_wake_fallback([], "", 0.018, 0.004, 0.85, 0.95, True)
+    assert ok_bare_fb is not None and ok_bare_fb[0] is True
+    print("[OK] WakeWordAssistant 60Hz hum filter, far-field AGC, stream gain, ring budget, and fallback guards verified")
 
     # Verify command VAD hysteresis, extended pause/max budgets, and peak-safe command PCM normalization
     from backend.wake_assistant import _compute_cmd_thresholds, _normalize_command_pcm
 
     assert wake_probe.CMD_SILENCE_TIMEOUT_SEC >= 1.75, "Command silence timeout must tolerate brief natural pauses"
     assert wake_probe.CMD_MAX_DURATION_SEC >= 18.0, "Command max duration must support multi-clause sentences"
-    quiet_start, quiet_keep = _compute_cmd_thresholds(wake_voice_rms=0.0307, bg_median=0.0045, noise_floor=0.0040)
-    assert 0.009 <= quiet_start <= 0.013, f"Expected adaptive quiet start threshold, got {quiet_start}"
-    assert 0.008 <= quiet_keep < quiet_start, f"Expected hysteresis keep < start above noise floor, got keep={quiet_keep} start={quiet_start}"
+    quiet_start, quiet_keep = _compute_cmd_thresholds(wake_voice_rms=0.022, bg_median=0.0045, noise_floor=0.0040)
+    assert 0.0085 <= quiet_start <= 0.011, f"Expected far-field quiet start threshold, got {quiet_start}"
+    assert 0.0068 <= quiet_keep < quiet_start, f"Expected hysteresis keep < start above noise floor, got keep={quiet_keep} start={quiet_start}"
     noisy_start, noisy_keep = _compute_cmd_thresholds(wake_voice_rms=0.060, bg_median=0.045, noise_floor=0.035)
     assert noisy_keep >= 0.045 and noisy_keep <= noisy_start, f"Expected noisy keep >= bg_median and <= start, got keep={noisy_keep} start={noisy_start}"
 
     quiet_cmd = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.042 * 32768.0).astype(np.int16)
+    far_cmd = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.022 * 32768.0).astype(np.int16)
     burst_cmd = quiet_cmd.copy()
     burst_cmd[:1600] = (np.sin(2.0 * math.pi * 400.0 * np.arange(1600, dtype=np.float32) / 16000.0) * 0.30 * 32768.0).astype(np.int16)
     norm_quiet = np.frombuffer(_normalize_command_pcm(quiet_cmd.tobytes(), noise_floor=0.004), dtype=np.int16)
     norm_quiet_rms = float(np.sqrt(np.mean((norm_quiet.astype(np.float32) / 32768.0) ** 2)))
-    assert norm_quiet_rms >= 0.10, f"Quiet command PCM must normalize toward ~0.12 RMS (got {norm_quiet_rms:.4f})"
+    assert norm_quiet_rms >= 0.10, f"Quiet command PCM must normalize toward ~0.14 RMS (got {norm_quiet_rms:.4f})"
+    norm_far = np.frombuffer(_normalize_command_pcm(far_cmd.tobytes(), noise_floor=0.004), dtype=np.int16)
+    norm_far_rms = float(np.sqrt(np.mean((norm_far.astype(np.float32) / 32768.0) ** 2)))
+    assert norm_far_rms >= 0.11, f"Far-field 0.015 RMS command PCM must normalize >=0.11 (got {norm_far_rms:.4f})"
     norm_burst = np.frombuffer(_normalize_command_pcm(burst_cmd.tobytes(), noise_floor=0.004), dtype=np.int16)
     norm_burst_tail_rms = float(np.sqrt(np.mean((norm_burst[1600:].astype(np.float32) / 32768.0) ** 2)))
     norm_burst_peak = float(np.max(np.abs(norm_burst.astype(np.float32))) / 32768.0)

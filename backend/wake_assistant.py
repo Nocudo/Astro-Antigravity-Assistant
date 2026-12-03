@@ -60,6 +60,12 @@ WAKE_DECOY_WORDS = (
     "adentro",
     "efe",
     "trono",
+    "desastre",
+    "catastro",
+    "arrastro",
+    "gastro",
+    "astronauta",
+    "astrología",
     "hacia",
     "así",
     "aquí",
@@ -107,12 +113,21 @@ WAKE_DECOY_WORDS = (
     "sin",
     "son",
     "hay",
+    "el",
+    "la",
+    "me",
+    "oyes",
+    "hoy",
+    "sí",
+    "bien",
 )
 
 
 _WAKE_HOMOPHONES = frozenset({"atroz", "atrás", "atras", "hazlo"})
-_WAKE_DISTORTED_PREFIXES = frozenset({"oye", "hola", "hey", "ok", "hoy", "ya", "allá", "alla"})
-_WAKE_PREFIX_DISTORTIONS = frozenset({"adentro", "dentro", "atroz", "atrás", "atras", "hazlo"})
+_WAKE_DISTANT_HOMOPHONES = frozenset({"hasta", "alto"})
+_WAKE_DISTORTED_PREFIXES = frozenset({"oye", "hola", "hey", "ok", "okay", "hoy", "ya", "allá", "alla", "me", "oyes", "al"})
+_WAKE_PREFIX_DISTORTIONS = frozenset({"adentro", "dentro", "atroz", "atrás", "atras", "hazlo", "hasta", "pero", "estas", "tres", "trono"})
+_RESCUE_PREFIX_ONLY = frozenset({"hola", "oye", "hey", "ok", "okay", "me", "oyes", "hoy", "eh", "ah"})
 
 
 class _StreamingHighPassFilter:
@@ -155,56 +170,29 @@ class _StreamingHighPassFilter:
 
 
 def _apply_gain_int16(samples: np.ndarray, gain: float) -> np.ndarray:
-    """Scale int16 samples safely when gain differs noticeably from unity."""
-    if abs(gain - 1.0) < 0.05:
+    """Scale int16 samples with soft-knee limiting above 0.78 FS to avoid harsh clipping."""
+    if abs(gain - 1.0) < 0.05 or samples.size == 0:
         return samples
-    return np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
+    scaled = (samples.astype(np.float32) / 32768.0) * float(gain)
+    over = np.abs(scaled) > 0.78
+    if np.any(over):
+        sign = np.sign(scaled[over])
+        excess = np.abs(scaled[over]) - 0.78
+        scaled[over] = sign * (0.78 + 0.18 * np.tanh(excess / 0.18))
+    return np.clip(scaled * 32768.0, -32768.0, 32767.0).astype(np.int16)
 
 
-def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: float) -> np.ndarray:
-    """Normalize both overdriven (>0.18) and quiet clear speech (<0.105) toward 0.12 RMS."""
-    if samples.size == 0 or peak_rms <= 0.0:
-        return samples
-    gain = 1.0
-    if peak_rms > 0.18:
-        gain = 0.12 / peak_rms
-    elif peak_rms < 0.105 and peak_rms >= max(0.018, noise_floor * 2.2):
-        gain = min(4.0, 0.12 / peak_rms)
-    return _apply_gain_int16(samples, gain)
-
-
-def _compute_cmd_thresholds(
-    wake_voice_rms: float,
-    bg_median: float,
-    noise_floor: float,
-) -> tuple[float, float]:
-    """Compute adaptive (start, keep) RMS thresholds with hysteresis for quiet and noisy rooms."""
-    nf = max(0.003, float(noise_floor))
-    bg = max(nf, float(bg_median))
-    wv = max(0.0, float(wake_voice_rms))
-    start_upper = max(0.048, wv * 0.42)
-    start_adaptive = max(bg * 1.30 + 0.005, nf * 1.45 + 0.005)
-    start_thresh = max(0.011, min(start_upper, start_adaptive))
-
-    keep_adaptive = max(bg * 1.10 + 0.003, nf * 1.25 + 0.003)
-    keep_thresh = max(0.0085, min(start_thresh * 0.85, keep_adaptive))
-    keep_thresh = min(start_thresh, max(keep_thresh, bg * 1.08 + 0.003))
-    return start_thresh, keep_thresh
-
-
-def _normalize_command_pcm(
-    pcm_bytes: bytes,
+def _active_speech_ref_rms(
+    samples: np.ndarray,
     noise_floor: float,
     frame_len: int = 1600,
-) -> bytes:
-    """Peak-safe gain normalization so quiet speech and trailing words reach ~0.12 RMS for STT."""
-    if not pcm_bytes:
-        return pcm_bytes
-    samples = np.frombuffer(pcm_bytes, dtype=np.int16)
-    if samples.size == 0:
-        return pcm_bytes
-
+    min_floor: float = 0.008,
+    nf_mult: float = 1.8,
+    pct: float = 75.0,
+) -> tuple[float, float]:
+    """Return (active_percentile_rms, max_abs) for normalized float32 samples."""
     f = samples.astype(np.float32) / 32768.0
+    max_abs = float(np.max(np.abs(f))) if f.size else 0.0
     if f.size <= frame_len:
         frame_rms = np.array([float(np.sqrt(np.mean(f * f)))], dtype=np.float32)
     else:
@@ -218,11 +206,83 @@ def _normalize_command_pcm(
         else:
             frame_rms = rms_list
 
-    active = frame_rms[frame_rms >= max(0.010, float(noise_floor) * 2.0)]
+    gate = max(min_floor, float(noise_floor) * nf_mult)
+    active = frame_rms[frame_rms >= gate]
     if active.size == 0:
+        return 0.0, max_abs
+    return float(np.percentile(active, pct)), max_abs
+
+
+def _stage1_stream_gain(noise_floor: float, current_gain: float) -> float:
+    """Smooth quiet-room digital preamp for Stage-1 wake recognition (backs off in noise)."""
+    target = min(2.4, max(1.0, 0.011 / max(float(noise_floor), 0.0040)))
+    return 0.90 * float(current_gain) + 0.10 * target
+
+
+def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: float) -> np.ndarray:
+    """Normalize both overdriven (>0.18) and quiet far-field speech (>=0.0085) toward ~0.13 RMS."""
+    if samples.size == 0 or peak_rms <= 0.0:
+        return samples
+    gate = max(0.0085, float(noise_floor) * 1.8)
+    if peak_rms < gate:
+        return samples
+    ref_rms, max_abs = _active_speech_ref_rms(
+        samples,
+        noise_floor=noise_floor,
+        min_floor=0.0085,
+        nf_mult=1.8,
+        pct=75.0,
+    )
+    if ref_rms <= 0.0:
+        ref_rms = float(peak_rms)
+    gain = 1.0
+    if ref_rms > 0.18:
+        gain = 0.12 / ref_rms
+    elif ref_rms < 0.105 and ref_rms >= gate:
+        safe_cap = (0.90 / max_abs) if max_abs > 1e-4 else 8.0
+        gain = min(8.0, safe_cap, 0.13 / ref_rms)
+    return _apply_gain_int16(samples, gain)
+
+
+def _compute_cmd_thresholds(
+    wake_voice_rms: float,
+    bg_median: float,
+    noise_floor: float,
+) -> tuple[float, float]:
+    """Compute adaptive (start, keep) RMS thresholds with hysteresis for quiet far-field and noisy rooms."""
+    nf = max(0.003, float(noise_floor))
+    bg = max(nf, float(bg_median))
+    wv = max(0.0, float(wake_voice_rms))
+    start_upper = max(0.048, wv * 0.42)
+    start_adaptive = max(bg * 1.35 + 0.0030, nf * 1.50 + 0.0030)
+    start_thresh = max(0.0085, min(start_upper, start_adaptive))
+
+    keep_adaptive = max(bg * 1.15 + 0.0020, nf * 1.25 + 0.0020)
+    keep_thresh = max(0.0068, min(start_thresh * 0.85, keep_adaptive))
+    keep_thresh = min(start_thresh, max(keep_thresh, bg * 1.10 + 0.0018))
+    return start_thresh, keep_thresh
+
+
+def _normalize_command_pcm(
+    pcm_bytes: bytes,
+    noise_floor: float,
+    frame_len: int = 1600,
+) -> bytes:
+    """Peak-safe gain normalization so quiet far-field speech and trailing words reach ~0.14 RMS for STT."""
+    if not pcm_bytes:
+        return pcm_bytes
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if samples.size == 0:
         return pcm_bytes
 
-    ref_rms = float(np.percentile(active, 60))
+    ref_rms, max_abs = _active_speech_ref_rms(
+        samples,
+        noise_floor=noise_floor,
+        frame_len=frame_len,
+        min_floor=0.0075,
+        nf_mult=1.75,
+        pct=60.0,
+    )
     if ref_rms <= 0.0:
         return pcm_bytes
 
@@ -230,9 +290,8 @@ def _normalize_command_pcm(
     if ref_rms > 0.18:
         gain = 0.12 / ref_rms
     elif ref_rms < 0.105:
-        max_abs = float(np.max(np.abs(f)))
-        safe_cap = (0.90 / max_abs) if max_abs > 1e-4 else 4.5
-        gain = min(4.5, safe_cap, 0.12 / ref_rms)
+        safe_cap = (0.90 / max_abs) if max_abs > 1e-4 else 8.0
+        gain = min(8.0, safe_cap, 0.14 / ref_rms)
 
     return _apply_gain_int16(samples, gain).tobytes()
 
@@ -308,7 +367,7 @@ class WakeWordAssistant:
     CMD_SILENCE_TIMEOUT_SEC = 1.85
     CMD_MAX_DURATION_SEC = 20.0
     RECENT_RMS_CHUNKS = 16
-    WAKE_RING_CHUNKS = 24
+    WAKE_RING_CHUNKS = 30
 
     def __init__(
         self,
@@ -517,10 +576,15 @@ class WakeWordAssistant:
             req_prefix = self._require_prefix
 
         phrases: list[str] = [f"oye {ww}", f"hey {ww}", f"hola {ww}", f"ok {ww}"]
+        find_word = getattr(self._model, "FindWord", None) or getattr(self._model, "vosk_model_find_word", None)
         if not req_prefix:
             phrases.insert(0, ww)
+            try:
+                if find_word is None or (find_word("me") >= 0 and find_word("oyes") >= 0):
+                    phrases.append(f"me oyes {ww}")
+            except Exception:
+                pass
 
-        find_word = getattr(self._model, "FindWord", None) or getattr(self._model, "vosk_model_find_word", None)
         for decoy in WAKE_DECOY_WORDS:
             if decoy == ww:
                 continue
@@ -550,11 +614,11 @@ class WakeWordAssistant:
 
     @staticmethod
     def _wake_rms_thresh(noise_floor: float) -> float:
-        return max(0.012, noise_floor * 1.45 + 0.005)
+        return max(0.0085, noise_floor * 1.65 + 0.0025)
 
     @staticmethod
     def _cmd_speech_thresh(noise_floor: float) -> float:
-        return max(0.012, min(0.048, noise_floor * 1.35 + 0.005))
+        return max(0.0085, min(0.048, noise_floor * 1.50 + 0.0025))
 
     @staticmethod
     def _speech_band_ratio(samples: np.ndarray, sample_rate: int = 16000) -> float:
@@ -585,6 +649,32 @@ class WakeWordAssistant:
         blocks = f[: n_frames * frame_len].reshape(n_frames, frame_len)
         return float(np.max(np.sqrt(np.mean(blocks * blocks, axis=1))))
 
+    @staticmethod
+    def _decode_open_vosk(
+        open_rec: vosk.KaldiRecognizer,
+        samples: np.ndarray,
+        frame_len: int = 1600,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Decode int16 samples chunk-by-chunk so mid-buffer pauses never drop segments."""
+        open_rec.Reset()
+        flat = samples.reshape(-1)
+        texts: list[str] = []
+        words: list[dict[str, Any]] = []
+        for idx in range(0, flat.size, frame_len):
+            chunk = flat[idx : idx + frame_len]
+            if open_rec.AcceptWaveform(chunk.tobytes()):
+                seg = json.loads(open_rec.Result() or "{}")
+                seg_text = str(seg.get("text") or "").strip()
+                if seg_text:
+                    texts.append(seg_text)
+                words.extend(seg.get("result") or [])
+        final = json.loads(open_rec.FinalResult() or "{}")
+        final_text = str(final.get("text") or "").strip()
+        if final_text:
+            texts.append(final_text)
+        words.extend(final.get("result") or [])
+        return " ".join(texts).strip(), words
+
     def _match_wake_fallback(
         self,
         word_list: list[str],
@@ -595,24 +685,74 @@ class WakeWordAssistant:
         s1_conf: float,
         from_final: bool,
     ) -> tuple[bool, str] | None:
-        """Accept known small-Vosk phonetic distortions only when Stage-1 beat all decoys cleanly."""
+        """Accept known small-Vosk phonetic distortions or dropped-wake prefixes when Stage-1 beat all decoys."""
         if self._wake_word != "astro":
             return None
+        min_fb_rms = max(0.011, float(noise_floor) * 2.2)
         if peak_rms >= 0.22 and s1_conf >= 0.92 and (len(word_list) == 0 or set(word_list) <= {"cuatro"}):
             return True, f"{full_text or '<clipped>'} (clipped_mic->astro s1={s1_conf:.2f}, rms={peak_rms:.2f})"
-        if s1_conf >= 0.88 and len(word_list) <= 2 and peak_rms >= max(0.030, noise_floor * 2.0):
+        if s1_conf >= 0.88 and len(word_list) <= 2 and peak_rms >= min_fb_rms:
             if any(t in _WAKE_HOMOPHONES for t in word_list):
                 return True, f"{full_text} (homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
+            if from_final and s1_conf >= 0.92 and band_ratio >= 0.50 and any(t in _WAKE_DISTANT_HOMOPHONES for t in word_list):
+                return True, f"{full_text} (distant_homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
         if (
             from_final
-            and s1_conf >= 0.85
-            and len(word_list) <= 3
+            and s1_conf >= 0.80
+            and (len(word_list) <= 3 or (len(word_list) == 4 and s1_conf >= 0.92 and word_list[0] == "me"))
             and band_ratio >= 0.45
-            and peak_rms >= max(0.028, noise_floor * 2.5)
+            and peak_rms >= min_fb_rms
         ):
             for idx in range(len(word_list) - 1):
                 if word_list[idx] in _WAKE_DISTORTED_PREFIXES and word_list[idx + 1] in _WAKE_PREFIX_DISTORTIONS:
                     return True, f"{full_text} (prefix_homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
+        if (
+            from_final
+            and band_ratio >= 0.50
+            and peak_rms >= self._wake_rms_thresh(noise_floor)
+            and len(word_list) <= 2
+            and set(word_list) <= _RESCUE_PREFIX_ONLY
+        ):
+            req_s1 = 0.92 if len(word_list) == 0 else 0.88
+            if s1_conf >= req_s1:
+                return True, f"{full_text or '<bare>'} (s1_prefix_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
+        return None
+
+    def _scan_open_wake_tokens(
+        self,
+        words: list[dict[str, Any]],
+        full_text: str,
+        band_ratio: float,
+        require_prefix: bool,
+        s1_conf: float,
+    ) -> tuple[bool, str] | None:
+        ww = self._wake_word
+        accepted_tokens = {ww, f"{ww}s"}
+        for idx, item in enumerate(words):
+            word = str(item.get("word") or "").strip().lower()
+            if word not in accepted_tokens:
+                continue
+            conf = float(item.get("conf") or 0.0)
+            dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
+            if dur < 0.12 or dur > 1.40:
+                continue
+
+            has_prefix = False
+            if idx > 0:
+                prev = words[idx - 1]
+                prev_word = str(prev.get("word") or "").strip().lower()
+                gap = float(item.get("start") or 0.0) - float(prev.get("end") or 0.0)
+                if prev_word in WAKE_PREFIXES and -0.1 <= gap <= 0.55:
+                    has_prefix = True
+
+            if require_prefix and not has_prefix:
+                continue
+
+            if conf >= 0.35:
+                return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
+            if not require_prefix and ww == "astro" and s1_conf >= 0.88:
+                return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
+            return False, f"low_conf:{full_text}:{conf:.2f}"
         return None
 
     def _verify_wake_open_vocab(
@@ -636,58 +776,41 @@ class WakeWordAssistant:
         if band_ratio < 0.35:
             return False, f"non_speech_band:{band_ratio:.2f}"
 
-        open_samples = _normalize_wake_samples(samples, peak_rms=peak_rms, noise_floor=noise_floor)
+        slices: list[tuple[np.ndarray, float, float]] = [(samples, peak_rms, band_ratio)]
+        if samples.size > 24000:
+            tail = samples[-25600:]
+            tail_peak = self._peak_frame_rms(tail, self.BLOCKSIZE)
+            if tail_peak >= self._wake_rms_thresh(noise_floor):
+                tail_band = self._speech_band_ratio(tail, self.SAMPLE_RATE)
+                if tail_band >= 0.35:
+                    slices.append((tail, tail_peak, tail_band))
 
-        open_rec.Reset()
-        open_rec.AcceptWaveform(open_samples.tobytes())
-        res = json.loads(open_rec.FinalResult() or "{}")
-        words = res.get("result") or []
-        full_text = str(res.get("text") or "").strip()
-        word_list = [str(w.get("word") or "").strip().lower() for w in words if str(w.get("word") or "").strip()]
-
-        ww = self._wake_word
-        accepted_tokens = {ww, f"{ww}s"}
-        for idx, item in enumerate(words):
-            word = str(item.get("word") or "").strip().lower()
-            if word not in accepted_tokens:
-                continue
-            conf = float(item.get("conf") or 0.0)
-            dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
-            if dur < 0.12 or dur > 1.40:
-                continue
-
-            has_prefix = False
-            if idx > 0:
-                prev = words[idx - 1]
-                prev_word = str(prev.get("word") or "").strip().lower()
-                gap = float(item.get("start") or 0.0) - float(prev.get("end") or 0.0)
-                if prev_word in WAKE_PREFIXES and -0.1 <= gap <= 0.55:
-                    has_prefix = True
-
-            if require_prefix and not has_prefix:
-                continue
-
-            min_conf = 0.35
-            if conf >= min_conf:
-                return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
-            if not require_prefix and ww == "astro" and s1_conf >= 0.88:
-                return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
-            return False, f"low_conf:{full_text}:{conf:.2f}"
+        decoded: list[tuple[str, list[str], float, float]] = []
+        for sl, sl_peak, sl_band in slices:
+            open_samples = _normalize_wake_samples(sl, peak_rms=sl_peak, noise_floor=noise_floor)
+            full_text, words = self._decode_open_vosk(open_rec, open_samples, frame_len=self.BLOCKSIZE)
+            direct = self._scan_open_wake_tokens(words, full_text, sl_band, require_prefix, s1_conf)
+            if direct is not None:
+                if direct[0] or len(slices) == 1:
+                    return direct
+            word_list = [str(w.get("word") or "").strip().lower() for w in words if str(w.get("word") or "").strip()]
+            decoded.append((full_text, word_list, sl_peak, sl_band))
 
         if not require_prefix:
-            fallback = self._match_wake_fallback(
-                word_list=word_list,
-                full_text=full_text,
-                peak_rms=peak_rms,
-                noise_floor=noise_floor,
-                band_ratio=band_ratio,
-                s1_conf=s1_conf,
-                from_final=from_final,
-            )
-            if fallback is not None:
-                return fallback
+            for full_text, word_list, sl_peak, sl_band in decoded:
+                fallback = self._match_wake_fallback(
+                    word_list=word_list,
+                    full_text=full_text,
+                    peak_rms=sl_peak,
+                    noise_floor=noise_floor,
+                    band_ratio=sl_band,
+                    s1_conf=s1_conf,
+                    from_final=from_final,
+                )
+                if fallback is not None:
+                    return fallback
 
-        return False, f"no_wake_in_open:{full_text}"
+        return False, f"no_wake_in_open:{decoded[0][0]}"
 
     def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> float:
         if peak_rms < self._wake_rms_thresh(noise_floor):
@@ -724,9 +847,9 @@ class WakeWordAssistant:
         if self._model is not None:
             try:
                 rec = vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE)
-                rec.AcceptWaveform(norm_pcm)
-                final = json.loads(rec.FinalResult() or "{}")
-                return str(final.get("text") or "").strip()
+                norm_arr = np.frombuffer(norm_pcm, dtype=np.int16)
+                text, _ = self._decode_open_vosk(rec, norm_arr, frame_len=self.BLOCKSIZE)
+                return text
             except Exception:
                 pass
         return ""
@@ -752,6 +875,7 @@ class WakeWordAssistant:
         open_rec = self._build_open_recognizer()
         hpf = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=self.SAMPLE_RATE)
         noise_floor = 0.006
+        stream_gain = 1.0
         ambient_rms: list[float] = []
         recent_rms: list[float] = []
         wake_ring: list[np.ndarray] = []
@@ -778,6 +902,7 @@ class WakeWordAssistant:
                     last_audio_at = time.monotonic()
                     continue
                 hpf.reset()
+                stream_gain = 1.0
                 with self._lock:
                     self._state = "ready"
                     self._level = 0.0
@@ -823,12 +948,13 @@ class WakeWordAssistant:
                 partial_wake_hits = 0
                 continue
 
-            pcm_bytes = chunk.tobytes()
+            stream_gain = _stage1_stream_gain(noise_floor, stream_gain)
+            s1_bytes = _apply_gain_int16(chunk, stream_gain).tobytes()
             candidate = False
             from_final = False
             s1_conf = 0.0
-            partial_thresh = max(0.014, noise_floor * 1.55 + 0.005)
-            if wake_rec.AcceptWaveform(pcm_bytes):
+            partial_thresh = max(0.0095, noise_floor * 1.75 + 0.0025)
+            if wake_rec.AcceptWaveform(s1_bytes):
                 res = json.loads(wake_rec.Result() or "{}")
                 s1_conf = self._stage1_final_hit(res, peak_recent_rms, noise_floor)
                 if s1_conf > 0.0:
@@ -939,7 +1065,7 @@ class WakeWordAssistant:
                 with self._lock:
                     self._level = 0.55 * self._level + 0.45 * scaled
 
-                active_thresh = cmd_keep_thresh if speech_started else cmd_start_thresh
+                active_thresh = cmd_keep_thresh if (speech_started or consecutive_loud > 0) else cmd_start_thresh
                 if c_rms >= active_thresh:
                     consecutive_loud += 1
                     last_voice_ts = cur_t

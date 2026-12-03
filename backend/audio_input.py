@@ -173,7 +173,18 @@ class VoiceDictationEngine:
 
         def _worker() -> dict[str, Any]:
             try:
-                audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
+                from backend.wake_assistant import _StreamingHighPassFilter, _normalize_command_pcm
+
+                raw_arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                filt_arr = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=self.SAMPLE_RATE).process(raw_arr)
+                nf = 0.005
+                if filt_arr.size >= 1600:
+                    n_blk = filt_arr.size // 1600
+                    f_blk = filt_arr[: n_blk * 1600].reshape(n_blk, 1600).astype(np.float32) / 32768.0
+                    blk_rms = np.sqrt(np.mean(f_blk * f_blk, axis=1))
+                    nf = max(0.004, min(0.045, float(np.percentile(blk_rms, 15))))
+                clean_pcm = _normalize_command_pcm(filt_arr.tobytes(), noise_floor=nf, frame_len=1600)
+                audio = sr.AudioData(clean_pcm, self.SAMPLE_RATE, 2)
                 text = self._recognizer.recognize_google(audio, language=language)
                 res = {"ok": True, "text": text.strip(), "duration": round(duration, 1)}
             except sr.UnknownValueError:
