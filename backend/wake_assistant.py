@@ -154,6 +154,13 @@ class _StreamingHighPassFilter:
         return clipped.reshape(samples.shape)
 
 
+def _apply_gain_int16(samples: np.ndarray, gain: float) -> np.ndarray:
+    """Scale int16 samples safely when gain differs noticeably from unity."""
+    if abs(gain - 1.0) < 0.05:
+        return samples
+    return np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
+
+
 def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: float) -> np.ndarray:
     """Normalize both overdriven (>0.18) and quiet clear speech (<0.105) toward 0.12 RMS."""
     if samples.size == 0 or peak_rms <= 0.0:
@@ -163,9 +170,71 @@ def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: f
         gain = 0.12 / peak_rms
     elif peak_rms < 0.105 and peak_rms >= max(0.018, noise_floor * 2.2):
         gain = min(4.0, 0.12 / peak_rms)
-    if abs(gain - 1.0) < 0.05:
-        return samples
-    return np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
+    return _apply_gain_int16(samples, gain)
+
+
+def _compute_cmd_thresholds(
+    wake_voice_rms: float,
+    bg_median: float,
+    noise_floor: float,
+) -> tuple[float, float]:
+    """Compute adaptive (start, keep) RMS thresholds with hysteresis for quiet and noisy rooms."""
+    nf = max(0.003, float(noise_floor))
+    bg = max(nf, float(bg_median))
+    wv = max(0.0, float(wake_voice_rms))
+    start_upper = max(0.048, wv * 0.42)
+    start_adaptive = max(bg * 1.30 + 0.005, nf * 1.45 + 0.005)
+    start_thresh = max(0.011, min(start_upper, start_adaptive))
+
+    keep_adaptive = max(bg * 1.10 + 0.003, nf * 1.25 + 0.003)
+    keep_thresh = max(0.0085, min(start_thresh * 0.85, keep_adaptive))
+    keep_thresh = min(start_thresh, max(keep_thresh, bg * 1.08 + 0.003))
+    return start_thresh, keep_thresh
+
+
+def _normalize_command_pcm(
+    pcm_bytes: bytes,
+    noise_floor: float,
+    frame_len: int = 1600,
+) -> bytes:
+    """Peak-safe gain normalization so quiet speech and trailing words reach ~0.12 RMS for STT."""
+    if not pcm_bytes:
+        return pcm_bytes
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if samples.size == 0:
+        return pcm_bytes
+
+    f = samples.astype(np.float32) / 32768.0
+    if f.size <= frame_len:
+        frame_rms = np.array([float(np.sqrt(np.mean(f * f)))], dtype=np.float32)
+    else:
+        n_full = f.size // frame_len
+        blocks = f[: n_full * frame_len].reshape(n_full, frame_len)
+        rms_list = np.sqrt(np.mean(blocks * blocks, axis=1))
+        rem = f[n_full * frame_len :]
+        if rem.size >= 160:
+            rem_rms = np.array([float(np.sqrt(np.mean(rem * rem)))], dtype=np.float32)
+            frame_rms = np.concatenate([rms_list, rem_rms])
+        else:
+            frame_rms = rms_list
+
+    active = frame_rms[frame_rms >= max(0.010, float(noise_floor) * 2.0)]
+    if active.size == 0:
+        return pcm_bytes
+
+    ref_rms = float(np.percentile(active, 60))
+    if ref_rms <= 0.0:
+        return pcm_bytes
+
+    gain = 1.0
+    if ref_rms > 0.18:
+        gain = 0.12 / ref_rms
+    elif ref_rms < 0.105:
+        max_abs = float(np.max(np.abs(f)))
+        safe_cap = (0.90 / max_abs) if max_abs > 1e-4 else 4.5
+        gain = min(4.5, safe_cap, 0.12 / ref_rms)
+
+    return _apply_gain_int16(samples, gain).tobytes()
 
 
 def get_vosk_model_dir() -> Path:
@@ -235,6 +304,9 @@ class WakeWordAssistant:
     CHANNELS = 1
     BLOCKSIZE = 1600  # 100ms frames at 16 kHz
     STALL_TIMEOUT_SEC = 2.5
+    CMD_START_TIMEOUT_SEC = 4.5
+    CMD_SILENCE_TIMEOUT_SEC = 1.85
+    CMD_MAX_DURATION_SEC = 20.0
     RECENT_RMS_CHUNKS = 16
     WAKE_RING_CHUNKS = 24
 
@@ -634,8 +706,9 @@ class WakeWordAssistant:
                 return conf
         return 0.0
 
-    def _transcribe_pcm(self, pcm_bytes: bytes, language: str) -> str:
-        audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
+    def _transcribe_pcm(self, pcm_bytes: bytes, language: str, noise_floor: float = 0.006) -> str:
+        norm_pcm = _normalize_command_pcm(pcm_bytes, noise_floor=noise_floor, frame_len=self.BLOCKSIZE)
+        audio = sr.AudioData(norm_pcm, self.SAMPLE_RATE, 2)
         try:
             text = self._recognizer.recognize_google(audio, language=language)
             if text and text.strip():
@@ -651,7 +724,7 @@ class WakeWordAssistant:
         if self._model is not None:
             try:
                 rec = vosk.KaldiRecognizer(self._model, self.SAMPLE_RATE)
-                rec.AcceptWaveform(pcm_bytes)
+                rec.AcceptWaveform(norm_pcm)
                 final = json.loads(rec.FinalResult() or "{}")
                 return str(final.get("text") or "").strip()
             except Exception:
@@ -824,16 +897,10 @@ class WakeWordAssistant:
             self._drain_audio_queue()
             hpf.reset()
 
-            cmd_start_thresh = max(
-                0.014,
-                min(
-                    max(0.048, wake_voice_rms * 0.42),
-                    max(bg_median * 1.30 + 0.005, noise_floor * 1.45 + 0.005),
-                ),
-            )
-            cmd_keep_thresh = max(
-                cmd_start_thresh,
-                min(max(0.055, wake_voice_rms * 0.38), bg_median * 1.25 + 0.005),
+            cmd_start_thresh, cmd_keep_thresh = _compute_cmd_thresholds(
+                wake_voice_rms=wake_voice_rms,
+                bg_median=bg_median,
+                noise_floor=noise_floor,
             )
             cmd_chunks: list[np.ndarray] = []
 
@@ -850,16 +917,16 @@ class WakeWordAssistant:
 
             speech_started = len(cmd_chunks) >= 2
             consecutive_loud = len(cmd_chunks)
-            listen_start = time.time()
+            listen_start = time.monotonic()
             last_voice_ts = listen_start
 
             while not self._stop_event.is_set() and not self._paused and self._enabled:
-                cur_t = time.time()
-                if not speech_started and (cur_t - listen_start) > 4.5:
+                cur_t = time.monotonic()
+                if not speech_started and (cur_t - listen_start) > self.CMD_START_TIMEOUT_SEC:
                     break
-                if speech_started and (cur_t - last_voice_ts) > 1.15:
+                if speech_started and (cur_t - last_voice_ts) > self.CMD_SILENCE_TIMEOUT_SEC:
                     break
-                if (cur_t - listen_start) > 10.0:
+                if (cur_t - listen_start) > self.CMD_MAX_DURATION_SEC:
                     break
 
                 try:
@@ -886,7 +953,7 @@ class WakeWordAssistant:
             if self._stop_event.is_set() or self._paused or not self._enabled:
                 continue
 
-            capture_dur = time.time() - listen_start
+            capture_dur = time.monotonic() - listen_start
             if not speech_started:
                 LOG.info("Wake capture done: speech=False dur=%.1fs thresh=%.4f -> text=''", capture_dur, cmd_start_thresh)
                 if self._on_play_sound:
@@ -906,7 +973,7 @@ class WakeWordAssistant:
                 lang = self._language
 
             merged_pcm = np.concatenate(cmd_chunks, axis=0).tobytes()
-            text = self._transcribe_pcm(merged_pcm, lang)
+            text = self._transcribe_pcm(merged_pcm, lang, noise_floor=noise_floor)
             LOG.info("Wake capture done: speech=True dur=%.1fs thresh=%.4f -> text=%r", capture_dur, cmd_keep_thresh, text)
 
             with self._lock:

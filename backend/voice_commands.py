@@ -164,7 +164,7 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
         return {"action": "new_chat", "prompt": remainder, "target_hint": ""}
 
     current_chat_match = re.match(
-        r"^(?:en\s+este\s+chat|en\s+esta\s+conversaci[oó]n|en\s+el\s+chat\s+actual|aqu[ií]|contin[uú]a)[\s,.:;-]+(.+)$",
+        r"^(?:(?:continuamos|continuemos|sigue|seguimos)\s+(?:en\s+(?:este|ese|el\s+mismo)\s+chat|en\s+esta\s+conversaci[oó]n|aqu[ií])|en\s+(?:este|ese|el\s+mismo)\s+chat|en\s+esta\s+conversaci[oó]n|en\s+el\s+chat\s+actual|aqu[ií]|contin[uú]a)[\s,.:;-]+(.+)$",
         stripped,
         flags=re.IGNORECASE,
     )

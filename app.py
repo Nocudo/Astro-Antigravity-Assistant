@@ -1207,6 +1207,9 @@ def run_self_test() -> int:
     assert parse_voice_command("Astro cancelar")["action"] == "cancel"
     assert parse_voice_command("no no")["action"] == "cancel"
     assert parse_voice_command("Astro nuevo chat haz un script")["action"] == "new_chat"
+    assert parse_voice_command("Astro continuamos en este chat revisa esto")["action"] == "send_current"
+    assert parse_voice_command("Astro continuemos en ese chat prueba")["action"] == "send_current"
+    assert parse_voice_command("Astro continuamos con el proyecto")["action"] == "send_prompt"
     print("[OK] Astro voice command parser assertions passed")
 
     tts = SpeechSynthesizer()
@@ -1282,6 +1285,35 @@ def run_self_test() -> int:
     ok_fb = wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.06, 0.004, 0.85, 0.90, True)
     assert ok_fb is not None and ok_fb[0] is True
     print("[OK] WakeWordAssistant 60Hz hum filter, symmetric AGC, ring budget, and fallback guards verified")
+
+    # Verify command VAD hysteresis, extended pause/max budgets, and peak-safe command PCM normalization
+    from backend.wake_assistant import _compute_cmd_thresholds, _normalize_command_pcm
+
+    assert wake_probe.CMD_SILENCE_TIMEOUT_SEC >= 1.75, "Command silence timeout must tolerate brief natural pauses"
+    assert wake_probe.CMD_MAX_DURATION_SEC >= 18.0, "Command max duration must support multi-clause sentences"
+    quiet_start, quiet_keep = _compute_cmd_thresholds(wake_voice_rms=0.0307, bg_median=0.0045, noise_floor=0.0040)
+    assert 0.009 <= quiet_start <= 0.013, f"Expected adaptive quiet start threshold, got {quiet_start}"
+    assert 0.008 <= quiet_keep < quiet_start, f"Expected hysteresis keep < start above noise floor, got keep={quiet_keep} start={quiet_start}"
+    noisy_start, noisy_keep = _compute_cmd_thresholds(wake_voice_rms=0.060, bg_median=0.045, noise_floor=0.035)
+    assert noisy_keep >= 0.045 and noisy_keep <= noisy_start, f"Expected noisy keep >= bg_median and <= start, got keep={noisy_keep} start={noisy_start}"
+
+    quiet_cmd = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.042 * 32768.0).astype(np.int16)
+    burst_cmd = quiet_cmd.copy()
+    burst_cmd[:1600] = (np.sin(2.0 * math.pi * 400.0 * np.arange(1600, dtype=np.float32) / 16000.0) * 0.30 * 32768.0).astype(np.int16)
+    norm_quiet = np.frombuffer(_normalize_command_pcm(quiet_cmd.tobytes(), noise_floor=0.004), dtype=np.int16)
+    norm_quiet_rms = float(np.sqrt(np.mean((norm_quiet.astype(np.float32) / 32768.0) ** 2)))
+    assert norm_quiet_rms >= 0.10, f"Quiet command PCM must normalize toward ~0.12 RMS (got {norm_quiet_rms:.4f})"
+    norm_burst = np.frombuffer(_normalize_command_pcm(burst_cmd.tobytes(), noise_floor=0.004), dtype=np.int16)
+    norm_burst_tail_rms = float(np.sqrt(np.mean((norm_burst[1600:].astype(np.float32) / 32768.0) ** 2)))
+    norm_burst_peak = float(np.max(np.abs(norm_burst.astype(np.float32))) / 32768.0)
+    assert norm_burst_tail_rms >= 0.065 and norm_burst_peak <= 0.94, f"Burst+soft-tail must boost tail without clipping (tail={norm_burst_tail_rms:.4f}, peak={norm_burst_peak:.4f})"
+    norm_noise = np.frombuffer(_normalize_command_pcm(noise_only.tobytes(), noise_floor=0.004), dtype=np.int16)
+    norm_noise_rms = float(np.sqrt(np.mean((norm_noise.astype(np.float32) / 32768.0) ** 2)))
+    assert norm_noise_rms < 0.010, f"Ambient noise-only command PCM must not be boosted (got {norm_noise_rms:.4f})"
+    norm_over = np.frombuffer(_normalize_command_pcm(overdriven.tobytes(), noise_floor=0.01), dtype=np.int16)
+    norm_over_rms = float(np.sqrt(np.mean((norm_over.astype(np.float32) / 32768.0) ** 2)))
+    assert norm_over_rms <= 0.135, f"Overdriven command PCM must be attenuated cleanly (got {norm_over_rms:.4f})"
+    print("[OK] Command VAD hysteresis and peak-safe PCM normalization verified")
 
     import urllib.error
     import urllib.request
