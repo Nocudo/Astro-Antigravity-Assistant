@@ -1217,6 +1217,72 @@ def run_self_test() -> int:
     assert is_vosk_model_ready(model_dir), f"Vosk model not ready at {model_dir}"
     print(f"[OK] Vosk offline model ready: {model_dir.name}")
 
+    # Verify stalled audio stream watchdog closes dead streams and drains stale queue frames cleanly
+    wake_probe = WakeWordAssistant(on_command_text=lambda _t: None)
+    assert wake_probe.STALL_TIMEOUT_SEC > 0
+    closed_flag = {"stopped": False, "closed": False}
+
+    class _StalledStream:
+        def stop(self) -> None:
+            closed_flag["stopped"] = True
+
+        def close(self) -> None:
+            closed_flag["closed"] = True
+
+    wake_probe._stream = _StalledStream()
+    wake_probe._audio_queue.put_nowait(b"\x00")
+    wake_probe._recover_stalled_stream()
+    assert closed_flag["stopped"] and closed_flag["closed"], "Stalled stream must be stopped and closed"
+    assert wake_probe._stream is None, "Stream reference must clear so _open_stream reopens"
+    assert wake_probe._audio_queue.empty(), "Stale frames must be drained on recovery"
+    print("[OK] WakeWordAssistant stalled-stream recovery verified")
+
+    # Verify 60Hz hum filter, symmetric AGC, and quiet-speech wake verification
+    import math
+    import numpy as np
+    from backend.wake_assistant import _StreamingHighPassFilter, _normalize_wake_samples
+
+    hpf = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=16000)
+    t_idx = np.arange(3200, dtype=np.float32) / 16000.0
+    hum_60 = (np.sin(2.0 * math.pi * 60.0 * t_idx) * 0.015 * 32768.0).astype(np.int16)
+    hum_in_rms = float(np.sqrt(np.mean((hum_60.astype(np.float32) / 32768.0) ** 2)))
+    hum_filtered = hpf.process(hum_60)
+    hum_out_rms = float(np.sqrt(np.mean((hum_filtered.astype(np.float32) / 32768.0) ** 2)))
+    assert hum_out_rms <= hum_in_rms * 0.35, f"60Hz hum must be attenuated >=9dB (in={hum_in_rms:.5f}, out={hum_out_rms:.5f})"
+
+    speech_400 = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.050 * 32768.0).astype(np.int16)
+    speech_in_rms = float(np.sqrt(np.mean((speech_400.astype(np.float32) / 32768.0) ** 2)))
+    hpf.reset()
+    speech_filtered = hpf.process(speech_400)
+    speech_out_rms = float(np.sqrt(np.mean((speech_filtered.astype(np.float32) / 32768.0) ** 2)))
+    assert speech_out_rms >= speech_in_rms * 0.85, f"400Hz speech must pass cleanly (in={speech_in_rms:.5f}, out={speech_out_rms:.5f})"
+
+    quiet_samples = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.050 * 32768.0).astype(np.int16)
+    quiet_in_rms = float(np.sqrt(np.mean((quiet_samples.astype(np.float32) / 32768.0) ** 2)))
+    boosted = _normalize_wake_samples(quiet_samples, peak_rms=quiet_in_rms, noise_floor=0.004)
+    boosted_rms = float(np.sqrt(np.mean((boosted.astype(np.float32) / 32768.0) ** 2)))
+    assert boosted_rms >= 0.11, f"Quiet clear speech must normalize to ~0.12 (in={quiet_in_rms:.4f}, out={boosted_rms:.4f})"
+
+    noise_only = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.006 * 32768.0).astype(np.int16)
+    unboosted = _normalize_wake_samples(noise_only, peak_rms=0.008, noise_floor=0.006)
+    unboosted_rms = float(np.sqrt(np.mean((unboosted.astype(np.float32) / 32768.0) ** 2)))
+    assert unboosted_rms < 0.012, f"Sub-threshold ambient noise must never be amplified (got rms={unboosted_rms:.4f})"
+
+    assert wake_probe.WAKE_RING_CHUNKS >= 24, "wake_ring must retain >=2.4s so trailing words do not push wake off"
+    overdriven = (np.sin(2.0 * math.pi * 400.0 * t_idx) * 0.50 * 32768.0).astype(np.int16)
+    over_in_rms = float(np.sqrt(np.mean((overdriven.astype(np.float32) / 32768.0) ** 2)))
+    attenuated = _normalize_wake_samples(overdriven, peak_rms=over_in_rms, noise_floor=0.01)
+    attenuated_rms = float(np.sqrt(np.mean((attenuated.astype(np.float32) / 32768.0) ** 2)))
+    assert attenuated_rms <= 0.13, f"Overdriven mic must still be attenuated cleanly (got rms={attenuated_rms:.4f})"
+
+    # Negative/positive boundary checks on Stage-2 fallback (no false triggers on partial/normal chatter)
+    assert wake_probe._match_wake_fallback(["ya", "dentro", "de", "poco"], "ya dentro de poco", 0.06, 0.004, 0.85, 0.90, True) is None
+    assert wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.06, 0.004, 0.85, 0.85, False) is None
+    assert wake_probe._match_wake_fallback(["maestro"], "maestro", 0.06, 0.004, 0.85, 0.95, True) is None
+    ok_fb = wake_probe._match_wake_fallback(["ya", "dentro"], "ya dentro", 0.06, 0.004, 0.85, 0.90, True)
+    assert ok_fb is not None and ok_fb[0] is True
+    print("[OK] WakeWordAssistant 60Hz hum filter, symmetric AGC, ring budget, and fallback guards verified")
+
     import urllib.error
     import urllib.request
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -56,6 +57,9 @@ WAKE_DECOY_WORDS = (
     "hazlo",
     "atrás",
     "atras",
+    "adentro",
+    "efe",
+    "trono",
     "hacia",
     "así",
     "aquí",
@@ -104,6 +108,64 @@ WAKE_DECOY_WORDS = (
     "son",
     "hay",
 )
+
+
+_WAKE_HOMOPHONES = frozenset({"atroz", "atrás", "atras", "hazlo"})
+_WAKE_DISTORTED_PREFIXES = frozenset({"oye", "hola", "hey", "ok", "hoy", "ya", "allá", "alla"})
+_WAKE_PREFIX_DISTORTIONS = frozenset({"adentro", "dentro", "atroz", "atrás", "atras", "hazlo"})
+
+
+class _StreamingHighPassFilter:
+    """Cascaded 2-stage 1-pole high-pass filter (~100 Hz) removing 60 Hz hum without block artifacts."""
+
+    def __init__(self, cutoff_hz: float = 100.0, sample_rate: int = 16000) -> None:
+        rc = 1.0 / (2.0 * math.pi * max(10.0, float(cutoff_hz)))
+        dt = 1.0 / float(max(1, sample_rate))
+        self._alpha = rc / (rc + dt)
+        self._s1 = (0.0, 0.0)
+        self._s2 = (0.0, 0.0)
+
+    def reset(self) -> None:
+        self._s1 = (0.0, 0.0)
+        self._s2 = (0.0, 0.0)
+
+    @staticmethod
+    def _run_pole(
+        vals: list[float],
+        alpha: float,
+        state: tuple[float, float],
+    ) -> tuple[list[float], tuple[float, float]]:
+        px, py = state
+        out: list[float] = []
+        append = out.append
+        for v in vals:
+            py = alpha * (py + v - px)
+            px = v
+            append(py)
+        return out, (px, py)
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        if samples.size == 0:
+            return samples
+        flat = samples.reshape(-1).astype(np.float32)
+        v1, self._s1 = self._run_pole(flat.tolist(), self._alpha, self._s1)
+        v2, self._s2 = self._run_pole(v1, self._alpha, self._s2)
+        clipped = np.clip(np.asarray(v2, dtype=np.float32), -32768.0, 32767.0).astype(np.int16)
+        return clipped.reshape(samples.shape)
+
+
+def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: float) -> np.ndarray:
+    """Normalize both overdriven (>0.18) and quiet clear speech (<0.105) toward 0.12 RMS."""
+    if samples.size == 0 or peak_rms <= 0.0:
+        return samples
+    gain = 1.0
+    if peak_rms > 0.18:
+        gain = 0.12 / peak_rms
+    elif peak_rms < 0.105 and peak_rms >= max(0.018, noise_floor * 2.2):
+        gain = min(4.0, 0.12 / peak_rms)
+    if abs(gain - 1.0) < 0.05:
+        return samples
+    return np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
 
 
 def get_vosk_model_dir() -> Path:
@@ -172,6 +234,9 @@ class WakeWordAssistant:
     SAMPLE_RATE = 16000
     CHANNELS = 1
     BLOCKSIZE = 1600  # 100ms frames at 16 kHz
+    STALL_TIMEOUT_SEC = 2.5
+    RECENT_RMS_CHUNKS = 16
+    WAKE_RING_CHUNKS = 24
 
     def __init__(
         self,
@@ -279,11 +344,7 @@ class WakeWordAssistant:
             self._level = 0.0
         self._close_stream()
         # Drain queue so worker exits promptly
-        while not self._audio_queue.empty():
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
+        self._drain_audio_queue()
 
     def pause(self) -> None:
         """Close the passive InputStream temporarily so manual mic recording gets exclusive access."""
@@ -342,11 +403,29 @@ class WakeWordAssistant:
                 self._stream = stream
             return True
         except Exception as exc:
+            LOG.warning("Wake audio stream open failed on device=%r: %s", dev, exc)
             with self._lock:
                 self._state = "error"
                 self._message = f"Micrófono ocupado o no disponible: {exc}"
                 self._message_until = time.time() + 5.0
             return False
+
+    def _drain_audio_queue(self) -> None:
+        while not self._audio_queue.empty():
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _recover_stalled_stream(self) -> None:
+        """Close a stalled PortAudio stream and drain stale frames so the loop reopens cleanly."""
+        LOG.warning(
+            "Wake audio stream stalled (no frames for %.1fs); reopening stream",
+            self.STALL_TIMEOUT_SEC,
+        )
+        self.set_transient_message("Reconectando micrófono...", 3.0)
+        self._close_stream()
+        self._drain_audio_queue()
 
     def _close_stream(self) -> None:
         with self._lock:
@@ -434,6 +513,36 @@ class WakeWordAssistant:
         blocks = f[: n_frames * frame_len].reshape(n_frames, frame_len)
         return float(np.max(np.sqrt(np.mean(blocks * blocks, axis=1))))
 
+    def _match_wake_fallback(
+        self,
+        word_list: list[str],
+        full_text: str,
+        peak_rms: float,
+        noise_floor: float,
+        band_ratio: float,
+        s1_conf: float,
+        from_final: bool,
+    ) -> tuple[bool, str] | None:
+        """Accept known small-Vosk phonetic distortions only when Stage-1 beat all decoys cleanly."""
+        if self._wake_word != "astro":
+            return None
+        if peak_rms >= 0.22 and s1_conf >= 0.92 and (len(word_list) == 0 or set(word_list) <= {"cuatro"}):
+            return True, f"{full_text or '<clipped>'} (clipped_mic->astro s1={s1_conf:.2f}, rms={peak_rms:.2f})"
+        if s1_conf >= 0.88 and len(word_list) <= 2 and peak_rms >= max(0.030, noise_floor * 2.0):
+            if any(t in _WAKE_HOMOPHONES for t in word_list):
+                return True, f"{full_text} (homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
+        if (
+            from_final
+            and s1_conf >= 0.85
+            and len(word_list) <= 3
+            and band_ratio >= 0.45
+            and peak_rms >= max(0.028, noise_floor * 2.5)
+        ):
+            for idx in range(len(word_list) - 1):
+                if word_list[idx] in _WAKE_DISTORTED_PREFIXES and word_list[idx + 1] in _WAKE_PREFIX_DISTORTIONS:
+                    return True, f"{full_text} (prefix_homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
+        return None
+
     def _verify_wake_open_vocab(
         self,
         open_rec: vosk.KaldiRecognizer,
@@ -441,8 +550,9 @@ class WakeWordAssistant:
         noise_floor: float,
         require_prefix: bool,
         s1_conf: float = 0.0,
+        from_final: bool = False,
     ) -> tuple[bool, str]:
-        """Stage-2 verification: energy, speech-band spectrum, clipped-mic normalization, and open-vocab confidence."""
+        """Stage-2 verification: energy, speech-band spectrum, symmetric AGC, and open-vocab confidence."""
         if samples.size < 1600:
             return False, "too_short"
 
@@ -454,11 +564,7 @@ class WakeWordAssistant:
         if band_ratio < 0.35:
             return False, f"non_speech_band:{band_ratio:.2f}"
 
-        # Soft-normalize overdriven / clipped microphones (e.g. rms 0.35-0.47 on desktop Realtek)
-        open_samples = samples
-        if peak_rms > 0.18:
-            gain = 0.12 / peak_rms
-            open_samples = np.clip(samples.astype(np.float32) * gain, -32768.0, 32767.0).astype(np.int16)
+        open_samples = _normalize_wake_samples(samples, peak_rms=peak_rms, noise_floor=noise_floor)
 
         open_rec.Reset()
         open_rec.AcceptWaveform(open_samples.tobytes())
@@ -496,14 +602,18 @@ class WakeWordAssistant:
                 return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
             return False, f"low_conf:{full_text}:{conf:.2f}"
 
-        # Stage-2 fallback ONLY when Stage-1 beat all 72 decoy words cleanly in closed grammar
-        if not require_prefix and ww == "astro" and s1_conf >= 0.88 and len(word_list) <= 2:
-            if peak_rms >= max(0.040, noise_floor * 1.8) and any(
-                t in {"atroz", "atrás", "atras", "hazlo"} for t in word_list
-            ):
-                return True, f"{full_text} (homophone->astro s1={s1_conf:.2f}, band={band_ratio:.2f})"
-            if peak_rms >= 0.22 and s1_conf >= 0.92 and (len(word_list) == 0 or set(word_list) <= {"cuatro"}):
-                return True, f"{full_text or '<clipped>'} (clipped_mic->astro s1={s1_conf:.2f}, rms={peak_rms:.2f})"
+        if not require_prefix:
+            fallback = self._match_wake_fallback(
+                word_list=word_list,
+                full_text=full_text,
+                peak_rms=peak_rms,
+                noise_floor=noise_floor,
+                band_ratio=band_ratio,
+                s1_conf=s1_conf,
+                from_final=from_final,
+            )
+            if fallback is not None:
+                return fallback
 
         return False, f"no_wake_in_open:{full_text}"
 
@@ -567,15 +677,18 @@ class WakeWordAssistant:
 
         wake_rec = self._build_wake_recognizer()
         open_rec = self._build_open_recognizer()
-        noise_floor = 0.008
+        hpf = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=self.SAMPLE_RATE)
+        noise_floor = 0.006
         ambient_rms: list[float] = []
         recent_rms: list[float] = []
         wake_ring: list[np.ndarray] = []
         partial_wake_hits = 0
+        last_audio_at = time.monotonic()
 
         while not self._stop_event.is_set() and self._enabled:
             if self._paused:
                 time.sleep(0.15)
+                last_audio_at = time.monotonic()
                 continue
 
             with self._lock:
@@ -589,15 +702,29 @@ class WakeWordAssistant:
             if self._stream is None:
                 if not self._open_stream():
                     time.sleep(2.0)
+                    last_audio_at = time.monotonic()
                     continue
+                hpf.reset()
                 with self._lock:
                     self._state = "ready"
                     self._level = 0.0
+                last_audio_at = time.monotonic()
 
             try:
                 chunk = self._audio_queue.get(timeout=0.25)
             except queue.Empty:
+                if (
+                    self._stream is not None
+                    and not self._paused
+                    and (time.monotonic() - last_audio_at) >= self.STALL_TIMEOUT_SEC
+                ):
+                    self._recover_stalled_stream()
+                    hpf.reset()
+                    time.sleep(0.35)
+                    last_audio_at = time.monotonic()
                 continue
+            last_audio_at = time.monotonic()
+            chunk = hpf.process(chunk)
 
             now = time.time()
             rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 32768.0
@@ -605,18 +732,18 @@ class WakeWordAssistant:
             if len(ambient_rms) > 40:  # ~4s rolling window tracks quiet troughs reliably even during speech/music
                 ambient_rms.pop(0)
             if len(ambient_rms) >= 5:
-                noise_floor = max(0.005, min(0.045, float(np.percentile(ambient_rms, 15))))
+                noise_floor = max(0.004, min(0.045, float(np.percentile(ambient_rms, 15))))
             else:
-                noise_floor = max(0.005, min(0.045, 0.9 * noise_floor + 0.1 * rms))
+                noise_floor = max(0.004, min(0.045, 0.9 * noise_floor + 0.1 * rms))
 
             recent_rms.append(rms)
-            if len(recent_rms) > 16:  # 1.6s rolling peak matches Vosk endpoint lag & wake_ring
+            if len(recent_rms) > self.RECENT_RMS_CHUNKS:
                 recent_rms.pop(0)
             peak_recent_rms = max(recent_rms) if recent_rms else rms
 
             flat = chunk.reshape(-1)
             wake_ring.append(flat)
-            if len(wake_ring) > 16:  # ~1.6s rolling audio for Stage-2 open-vocab check
+            if len(wake_ring) > self.WAKE_RING_CHUNKS:
                 wake_ring.pop(0)
 
             if now < self._mute_until:
@@ -661,10 +788,17 @@ class WakeWordAssistant:
                 noise_floor=noise_floor,
                 require_prefix=req_prefix,
                 s1_conf=s1_conf,
+                from_final=from_final,
             )
             if not ok_wake:
                 if from_final:
-                    LOG.info("Wake rejected (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
+                    LOG.info(
+                        "Wake rejected (%s) s1=%.2f rms=%.4f nf=%.4f",
+                        reason,
+                        s1_conf,
+                        peak_recent_rms,
+                        noise_floor,
+                    )
                     wake_rec.Reset()
                 continue
 
@@ -687,11 +821,8 @@ class WakeWordAssistant:
                     pass
 
             # Drain only pre-trigger frames queued before wake; do NOT prepend wake_ring (avoids "-tro" tail bleed)
-            while not self._audio_queue.empty():
-                try:
-                    self._audio_queue.get_nowait()
-                except queue.Empty:
-                    break
+            self._drain_audio_queue()
+            hpf.reset()
 
             cmd_start_thresh = max(
                 0.014,
@@ -710,7 +841,7 @@ class WakeWordAssistant:
             time.sleep(0.09)
             while not self._audio_queue.empty():
                 try:
-                    post_chunk = self._audio_queue.get_nowait()
+                    post_chunk = hpf.process(self._audio_queue.get_nowait())
                 except queue.Empty:
                     break
                 post_rms = float(np.sqrt(np.mean(post_chunk.astype(np.float32) ** 2))) / 32768.0
@@ -732,7 +863,7 @@ class WakeWordAssistant:
                     break
 
                 try:
-                    c_chunk = self._audio_queue.get(timeout=0.2)
+                    c_chunk = hpf.process(self._audio_queue.get(timeout=0.2))
                 except queue.Empty:
                     continue
 
@@ -796,12 +927,10 @@ class WakeWordAssistant:
                     pass
 
             # Drain audio accumulated during transcription/speech before resuming wake detection
-            while not self._audio_queue.empty():
-                try:
-                    self._audio_queue.get_nowait()
-                except queue.Empty:
-                    break
+            self._drain_audio_queue()
+            hpf.reset()
             wake_rec.Reset()
+            last_audio_at = time.monotonic()
             with self._lock:
                 if self._enabled and not self._paused:
                     self._state = "ready"
