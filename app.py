@@ -48,7 +48,6 @@ from backend.app_launcher import launch_local_app
 from backend.assets_gen import ensure_assets
 from backend.audio_input import VoiceDictationEngine
 from backend.config import APP_DISPLAY_NAME, ConfigManager, get_config_dir
-from backend.mesh_api import MeshApiServer
 from backend.monitor import AntigravityMonitor
 from backend.notifier import AlertNotifier
 from backend.startup import (
@@ -397,11 +396,6 @@ class AssistantApp:
         self.window: webview.Window | None = None
         self.tray: pystray.Icon | None = None
         self.hotkey = GlobalHotkeyListener(self.toggle_orb_or_show)
-        self.mesh_api = MeshApiServer(
-            get_snapshot=self._get_snapshot_copy,
-            get_token=lambda: str(self.config.get("mesh_api_token") or ""),
-            port=int(self.config.get("mesh_api_port") or 5765),
-        )
 
         self._hwnd: int | None = None
         self._scale: float = 1.25
@@ -890,10 +884,6 @@ class AssistantApp:
             self.hotkey.stop()
         except Exception:
             pass
-        try:
-            self.mesh_api.stop()
-        except Exception:
-            pass
         if self.tray:
             try:
                 self.tray.stop()
@@ -1090,8 +1080,6 @@ class AssistantApp:
         threading.Thread(target=self._focus_watch_loop, name="FocusWatchLoop", daemon=True).start()
         self.hotkey.start()
         self._start_tray()
-        if bool(self.config.get("mesh_api_enabled", True)):
-            self.mesh_api.start()
         if bool(self.config.get("wake_word_enabled", True)):
             self.wake.start()
 
@@ -1295,6 +1283,27 @@ def run_self_test() -> int:
     assert ytm_url.startswith("https://music.youtube.com/watch?v="), f"Expected direct YT Music watch URL, got {ytm_url}"
     yt_url = _resolve_media_autoplay_url("Soda Stereo De Música Ligera", service="youtube")
     assert yt_url.startswith("https://www.youtube.com/watch?v="), f"Expected direct YT watch URL, got {yt_url}"
+
+    # Real voice phrases & ASR homophones logged from microphone tests
+    for extra_rock_phrase in (
+        "Oye Astro pon rock clásico",
+        "Oye Astro con rock clásico",
+        "Oye Astro coloca rock clásico en youtube",
+        "Oye Astro toca música de rock de los 80",
+        "Oye Astro reproduce rock en español en YouTube",
+    ):
+        extra_parsed = parse_voice_command(extra_rock_phrase)
+        assert extra_parsed["action"] == "open_app" and extra_parsed["app_query"] == "musica_daniel", (
+            f"Expected musica_daniel for {extra_rock_phrase!r}, got {extra_parsed}"
+        )
+        assert extra_parsed.get("auto_play") is True
+
+    coloca_ytm = parse_voice_command("Oye Astro coloca Metallica en YouTube music")
+    assert coloca_ytm["action"] == "open_app" and coloca_ytm["display"].startswith("YouTube Music:")
+    assert coloca_ytm.get("auto_play") is True and coloca_ytm["search_query"] == "Metallica"
+
+    con_guard = parse_voice_command("Oye Astro con ese archivo revisa el bug")
+    assert con_guard["action"] == "send_prompt", f"'con ese archivo' must not match music, got {con_guard}"
     print("[OK] Astro voice command parser assertions passed")
 
     tts = SpeechSynthesizer()
@@ -1420,31 +1429,6 @@ def run_self_test() -> int:
     norm_over_rms = float(np.sqrt(np.mean((norm_over.astype(np.float32) / 32768.0) ** 2)))
     assert norm_over_rms <= 0.135, f"Overdriven command PCM must be attenuated cleanly (got {norm_over_rms:.4f})"
     print("[OK] Command VAD hysteresis and peak-safe PCM normalization verified")
-
-    import urllib.error
-    import urllib.request
-
-    test_token = "selftest_token_12345"
-    srv = MeshApiServer(get_snapshot=lambda: snap, get_token=lambda: test_token, port=0, bind_host="127.0.0.1")
-    port = srv.start()
-    assert port > 0, "MeshApiServer failed to start"
-    try:
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3)
-            raise AssertionError("Expected 401 without token")
-        except urllib.error.HTTPError as err:
-            assert err.code == 401, f"Expected 401, got {err.code}"
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/status",
-            headers={"X-Astro-Token": test_token},
-        )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode("utf-8"))
-            assert data.get("ok") is True
-    finally:
-        srv.stop()
-    print(f"[OK] MeshApiServer auth (401/200) passed on port {port}")
 
     print(f"[OK] Windows startup enabled: {is_startup_enabled()}")
     print("=== ALL SELF-TESTS PASSED ===")
