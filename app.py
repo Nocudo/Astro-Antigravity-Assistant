@@ -1302,6 +1302,26 @@ def run_self_test() -> int:
     assert coloca_ytm["action"] == "open_app" and coloca_ytm["display"].startswith("YouTube Music:")
     assert coloca_ytm.get("auto_play") is True and coloca_ytm["search_query"] == "Metallica"
 
+    multi_en_ytm = parse_voice_command("Astro pon rock clásico en inglés en youtube music")
+    assert multi_en_ytm["action"] == "open_app", f"Expected open_app for multi-en YTM, got {multi_en_ytm}"
+    assert multi_en_ytm["search_query"] == "rock clásico en inglés", f"Got search_query={multi_en_ytm}"
+    assert multi_en_ytm["display"] == "YouTube Music: rock clásico en inglés"
+    assert multi_en_ytm.get("auto_play") is True
+
+    multi_en_homophone = parse_voice_command("Astro con rock clásico en inglés en youtube music por favor")
+    assert multi_en_homophone["action"] == "open_app"
+    assert multi_en_homophone["search_query"] == "rock clásico en inglés"
+    assert multi_en_homophone["display"] == "YouTube Music: rock clásico en inglés"
+
+    multi_en_spotify = parse_voice_command("Astro coloca música en español en Spotify")
+    assert multi_en_spotify["action"] == "open_app"
+    assert multi_en_spotify["search_query"] == "música en español"
+    assert multi_en_spotify["display"] == "Spotify: música en español"
+
+    multi_en_daniel = parse_voice_command("Astro pon rock en español en youtube")
+    assert multi_en_daniel["action"] == "open_app" and multi_en_daniel["app_query"] == "musica_daniel"
+    assert multi_en_daniel.get("auto_play") is True
+
     con_guard = parse_voice_command("Oye Astro con ese archivo revisa el bug")
     assert con_guard["action"] == "send_prompt", f"'con ese archivo' must not match music, got {con_guard}"
     print("[OK] Astro voice command parser assertions passed")

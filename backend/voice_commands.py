@@ -32,7 +32,7 @@ _PLAY_VERBS = (
     "toca",
     "tocame",
 )
-_PLAY_VERB_RE_ALT = "|".join(_PLAY_VERBS)
+_PLAY_VERB_RE_ALT = "|".join((*_PLAY_VERBS, r"col[oó]came", r"t[oó]came", r"p[oó]ngame", r"reprod[uú]ceme"))
 _DANIEL_MUSIC_INTENT_RE = re.compile(
     rf"^(?:(?:{_PLAY_VERB_RE_ALT}|abre|abreme|abrir|inicia|lanza)\s+|con\s+(?=(?:(?:el|la|mi|algo\s+de|una?\s+lista\s+de)\s+)*(?:musica|rock)\b))?"
     r"(?:(?:el|la|mi|algo\s+de|una?\s+lista\s+de)\s+)*"
@@ -223,9 +223,32 @@ def _is_daniel_rock_music_request(
     return False
 
 
+def _split_in_app_clause(clean: str) -> tuple[bool, str, str] | None:
+    """Split '<play/search verb> <query> en <app>' from right to left so inner 'en' clauses stay in query."""
+    m_head = re.match(
+        rf"^({_PLAY_VERB_RE_ALT}|busca|buscar"
+        r"|con(?=\s+(?:(?:el|la|mi|algo\s+de|una?\s+lista\s+de)\s+)*(?:m[uú]sica|rock)\b))\s+(.+)$",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    if not m_head:
+        return None
+    verb = _normalize(m_head.group(1))
+    auto_play = verb in _PLAY_VERBS or verb == "con"
+    body = m_head.group(2).strip()
+    splits = list(re.finditer(r"\s+en\s+", body, flags=re.IGNORECASE))
+    for sep in reversed(splits):
+        cand_query = body[: sep.start()].strip()
+        cand_app = re.sub(r"^(?:el|la|los|las)\s+", "", body[sep.end() :].strip(), flags=re.IGNORECASE)
+        if cand_query and cand_app and resolve_app(cand_app) is not None:
+            return auto_play, cand_query, cand_app
+    return None
+
+
 def match_open_app_command(stripped: str) -> dict[str, Any] | None:
     """Detect requests to open standalone local/web apps (e.g. YouTube, Daniel's rock music, WhatsApp)."""
     clean = (stripped or "").strip().rstrip(".!?")
+    clean = re.sub(r"\s+por\s+favor$", "", clean, flags=re.IGNORECASE).strip()
     if not clean:
         return None
     norm_clean = _normalize(clean)
@@ -236,16 +259,9 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
     search_query = ""
     auto_play = False
 
-    m_in_app = re.match(
-        rf"^({_PLAY_VERB_RE_ALT}|col[oó]came|t[oó]came|p[oó]ngame|reprod[uú]ceme|busca|buscar)\s+(.+?)\s+en\s+(.+)$",
-        clean,
-        flags=re.IGNORECASE,
-    )
-    if m_in_app:
-        verb = _normalize(m_in_app.group(1))
-        auto_play = verb in _PLAY_VERBS
-        search_query = m_in_app.group(2).strip()
-        app_query = re.sub(r"^(?:el|la|los|las)\s+", "", m_in_app.group(3).strip(), flags=re.IGNORECASE)
+    in_app = _split_in_app_clause(clean)
+    if in_app is not None:
+        auto_play, search_query, app_query = in_app
         if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
             search_query = ""
     else:
@@ -262,7 +278,7 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
                 search_query = ""
         else:
             m_direct = re.match(
-                rf"^(abre|abrir|abreme|lanza|inicia|ejecuta|{_PLAY_VERB_RE_ALT})\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
+                rf"^(abre|abrir|abreme|lanza|inicia|ejecuta|{_PLAY_VERB_RE_ALT})\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+)$",
                 clean,
                 flags=re.IGNORECASE,
             )
