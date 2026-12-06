@@ -20,6 +20,7 @@ import sounddevice as sd
 import speech_recognition as sr
 import vosk
 
+from backend.audio_input import resolve_voice_input_device
 from backend.config import get_config_dir
 
 LOG = logging.getLogger("antigravity_assistant.wake")
@@ -126,7 +127,7 @@ WAKE_DECOY_WORDS = (
 _WAKE_HOMOPHONES = frozenset({"atroz", "atrás", "atras", "hazlo"})
 _WAKE_DISTANT_HOMOPHONES = frozenset({"hasta", "alto"})
 _WAKE_DISTORTED_PREFIXES = frozenset({"oye", "hola", "hey", "ok", "okay", "hoy", "ya", "allá", "alla", "me", "oyes", "al"})
-_WAKE_PREFIX_DISTORTIONS = frozenset({"adentro", "dentro", "atroz", "atrás", "atras", "hazlo", "hasta", "pero", "estas", "tres", "trono"})
+_WAKE_PREFIX_DISTORTIONS = frozenset({"adentro", "dentro", "atroz", "atrás", "atras", "hazlo", "hasta", "pero", "estas", "tres", "trono", "trop", "tropa"})
 _RESCUE_PREFIX_ONLY = frozenset({"hola", "oye", "hey", "ok", "okay", "me", "oyes", "hoy", "eh", "ah"})
 
 
@@ -515,21 +516,27 @@ class WakeWordAssistant:
                     pass
 
         try:
+            target_dev = resolve_voice_input_device(
+                dev,
+                sample_rate=self.SAMPLE_RATE,
+                channels=self.CHANNELS,
+            )
             stream = sd.InputStream(
                 samplerate=self.SAMPLE_RATE,
                 channels=self.CHANNELS,
                 dtype="int16",
                 blocksize=self.BLOCKSIZE,
-                device=dev,
+                device=target_dev,
                 callback=_cb,
             )
             stream.start()
             try:
-                dev_info = sd.query_devices(dev if dev is not None else sd.default.device[0])
+                resolved_idx = target_dev if target_dev is not None else sd.default.device[0]
+                dev_info = sd.query_devices(resolved_idx)
                 dev_name = dev_info.get("name", "?") if isinstance(dev_info, dict) else "?"
             except Exception:
                 dev_name = "?"
-            LOG.info("Wake audio stream opened on device=%r (%s)", dev, dev_name)
+            LOG.info("Wake audio stream opened on device=%r (resolved=%r, %s)", dev, target_dev, dev_name)
             with self._lock:
                 self._stream = stream
             return True

@@ -193,12 +193,16 @@ def is_antigravity_running() -> bool:
     return find_antigravity_window() is not None or bool(_get_antigravity_pids())
 
 
-def ensure_antigravity_window(launch_if_closed: bool = True, start_minimized: bool = False) -> int | None:
+def _ensure_antigravity_window_state(
+    launch_if_closed: bool = True,
+    start_minimized: bool = False,
+) -> tuple[int | None, bool]:
+    """Return (hwnd, just_launched) for the main Antigravity Desktop window."""
     hwnd = find_antigravity_window()
     if hwnd:
-        return hwnd
+        return hwnd, False
     if not launch_if_closed or not ANTIGRAVITY_EXE.exists():
-        return None
+        return None, False
     try:
         si = None
         if start_minimized:
@@ -207,14 +211,50 @@ def ensure_antigravity_window(launch_if_closed: bool = True, start_minimized: bo
             si.wShowWindow = SW_SHOWMINNOACTIVE
         subprocess.Popen([str(ANTIGRAVITY_EXE)], startupinfo=si, close_fds=True)
     except Exception:
-        return None
-    deadline = time.time() + 7.0
+        return None, False
+    deadline = time.time() + 10.0
     while time.time() < deadline:
         time.sleep(0.35)
         hwnd = find_antigravity_window()
         if hwnd:
-            return hwnd
-    return None
+            return hwnd, True
+    return None, False
+
+
+def ensure_antigravity_window(launch_if_closed: bool = True, start_minimized: bool = False) -> int | None:
+    hwnd, _ = _ensure_antigravity_window_state(
+        launch_if_closed=launch_if_closed,
+        start_minimized=start_minimized,
+    )
+    return hwnd
+
+
+def _chat_input_wait_schedule(just_launched: bool) -> tuple[int, float]:
+    """Return (attempts, delay_sec) to wait for the Electron chat composer to mount."""
+    if just_launched:
+        return 28, 0.50
+    return 5, 0.25
+
+
+def _wait_for_chat_input(
+    win: Any,
+    win_rect: tuple[int, int, int, int],
+    just_launched: bool,
+) -> tuple[Any | None, tuple[int, int, int, int]]:
+    attempts, delay = _chat_input_wait_schedule(just_launched)
+    cur_rect = win_rect
+    for attempt in range(attempts):
+        chat_input = _find_chat_input(win, cur_rect)
+        if chat_input is not None:
+            return chat_input, cur_rect
+        if attempt < attempts - 1:
+            time.sleep(delay)
+            try:
+                wr = win.rectangle()
+                cur_rect = (wr.left, wr.top, wr.right, wr.bottom)
+            except Exception:
+                pass
+    return None, cur_rect
 
 
 def _ensure_dpi_aware() -> None:
@@ -863,7 +903,7 @@ def send_prompt_to_antigravity(
     if not clean_prompt:
         return {"ok": False, "error": "Escribe o dicta un prompt primero."}
 
-    hwnd = ensure_antigravity_window(launch_if_closed=True, start_minimized=background)
+    hwnd, just_launched = _ensure_antigravity_window_state(launch_if_closed=True, start_minimized=background)
     if not hwnd:
         return {"ok": False, "error": "No se pudo abrir ni encontrar la ventana de Antigravity."}
 
@@ -876,6 +916,10 @@ def send_prompt_to_antigravity(
                 win = _connect_uia_window(hwnd)
                 wr = win.rectangle()
                 win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+
+                if just_launched:
+                    _, win_rect = _wait_for_chat_input(win, win_rect, just_launched=True)
+                    session.reassert_background()
 
                 if new_conversation:
                     btn = _find_new_convo_button(win, win_rect)
@@ -900,13 +944,7 @@ def send_prompt_to_antigravity(
                         time.sleep(0.30)
                         session.reassert_background()
 
-                chat_input = None
-                for attempt in range(5):
-                    chat_input = _find_chat_input(win, win_rect)
-                    if chat_input is not None:
-                        break
-                    if attempt < 4:
-                        time.sleep(0.25)
+                chat_input, win_rect = _wait_for_chat_input(win, win_rect, just_launched=False)
 
                 if chat_input is not None:
                     pasted, submitted = _silent_type_and_submit(
@@ -960,6 +998,9 @@ def send_prompt_to_antigravity(
         wr = win.rectangle()
         win_rect = (wr.left, wr.top, wr.right, wr.bottom)
 
+        if just_launched:
+            _, win_rect = _wait_for_chat_input(win, win_rect, just_launched=True)
+
         if new_conversation:
             btn = _find_new_convo_button(win, win_rect)
             if btn is None:
@@ -982,12 +1023,7 @@ def send_prompt_to_antigravity(
                 _click_screen_point((ir.left + ir.right) // 2, (ir.top + ir.bottom) // 2)
                 time.sleep(0.30)
 
-        for attempt in range(5):
-            chat_input = _find_chat_input(win, win_rect)
-            if chat_input is not None:
-                break
-            if attempt < 4:
-                time.sleep(0.25)
+        chat_input, win_rect = _wait_for_chat_input(win, win_rect, just_launched=False)
     except Exception as exc:
         LOG.warning("Antigravity foreground UIA lookup error: %s", exc)
         chat_input = None

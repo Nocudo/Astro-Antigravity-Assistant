@@ -4,11 +4,146 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
+
+_SKIP_INPUT_SUBSTRINGS = (
+    "asignador de sonido",
+    "microsoft sound mapper",
+    "controlador primario",
+    "primary sound capture",
+    "mezcla estéreo",
+    "stereo mix",
+)
+_INSTRUMENT_INPUT_HINTS = ("bomge",)
+_VOICE_API_PRIORITY = {
+    "mme": 0,
+    "windows directsound": 1,
+    "windows wasapi": 2,
+}
+
+
+def _is_instrument_input(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(hint in low for hint in _INSTRUMENT_INPUT_HINTS)
+
+
+def _can_open_input(device_index: int, sample_rate: int = 16000, channels: int = 1) -> bool:
+    try:
+        sd.check_input_settings(
+            device=device_index,
+            samplerate=sample_rate,
+            channels=channels,
+            dtype="int16",
+        )
+        return True
+    except Exception:
+        return False
+
+
+def select_voice_input_devices(
+    all_devs: Sequence[dict[str, Any]],
+    hostapis: Sequence[dict[str, Any]],
+    default_in: int | None,
+    can_open_fn: Callable[[int], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Return deduplicated 16 kHz-compatible Windows voice microphones (MME/DirectSound preferred)."""
+    candidates: list[tuple[int, bool, int, str, str]] = []
+    for idx, dev in enumerate(all_devs):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        name = str(dev.get("name", "")).strip()
+        low = name.lower()
+        if not name or "@system32" in low or "\r" in name or "\n" in name:
+            continue
+        if any(skip in low for skip in _SKIP_INPUT_SUBSTRINGS):
+            continue
+        api_idx = int(dev.get("hostapi", 0))
+        api_name = str(hostapis[api_idx].get("name", "")) if 0 <= api_idx < len(hostapis) else ""
+        prio = _VOICE_API_PRIORITY.get(api_name.lower(), 9)
+        if prio == 9:
+            continue
+        if can_open_fn is not None and not can_open_fn(idx):
+            continue
+        candidates.append((prio, idx != default_in, idx, name, api_name))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    devices: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for _prio, not_def, idx, name, api_name in candidates:
+        norm = name[:26].lower()
+        if norm in seen_names:
+            continue
+        seen_names.add(norm)
+        devices.append(
+            {
+                "index": idx,
+                "name": name,
+                "api": api_name,
+                "is_default": not not_def,
+            }
+        )
+    return devices
+
+
+def resolve_preferred_voice_device(
+    all_devs: Sequence[dict[str, Any]],
+    hostapis: Sequence[dict[str, Any]],
+    default_in: int | None,
+    explicit_device: int | None = None,
+    can_open_fn: Callable[[int], bool] | None = None,
+) -> int | None:
+    """Honor explicit mic selection; otherwise avoid silent guitar interfaces when a voice mic exists."""
+    if explicit_device is not None:
+        return explicit_device
+    default_name = ""
+    if isinstance(default_in, int) and 0 <= default_in < len(all_devs):
+        default_name = str(all_devs[default_in].get("name", ""))
+    if not _is_instrument_input(default_name):
+        return None
+    listed = select_voice_input_devices(all_devs, hostapis, default_in, can_open_fn=can_open_fn)
+    voice_mics = [d for d in listed if not _is_instrument_input(str(d.get("name", "")))]
+    if not voice_mics:
+        return None
+    voice_mics.sort(key=lambda d: (0 if "realtek" in str(d.get("name", "")).lower() else 1, int(d["index"])))
+    return int(voice_mics[0]["index"])
+
+
+def _default_input_index() -> int | None:
+    """Safely extract PortAudio's default input device index from sounddevice._InputOutputPair or int."""
+    raw = sd.default.device
+    try:
+        val = raw if isinstance(raw, (int, float)) else raw[0]
+        idx = int(val)
+        return idx if idx >= 0 else None
+    except Exception:
+        return None
+
+
+def resolve_voice_input_device(
+    explicit_device: int | None = None,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> int | None:
+    """Resolve the active voice input device index, protecting against silent guitar-interface hijacks."""
+    if explicit_device is not None:
+        return explicit_device
+    try:
+        default_in = _default_input_index()
+        all_devs = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        return resolve_preferred_voice_device(
+            all_devs,
+            hostapis,
+            default_in=default_in,
+            explicit_device=None,
+            can_open_fn=lambda idx: _can_open_input(idx, sample_rate=sample_rate, channels=channels),
+        )
+    except Exception:
+        return explicit_device
 
 
 class VoiceDictationEngine:
@@ -36,61 +171,21 @@ class VoiceDictationEngine:
         return self._level
 
     def list_input_devices(self) -> list[dict[str, Any]]:
-        """Return a clean, deduplicated list of usable Windows input microphones."""
-        devices: list[dict[str, Any]] = []
-        seen_names: set[str] = set()
+        """Return a clean, deduplicated list of usable 16 kHz Windows input microphones."""
         try:
-            default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
-            all_devs = sd.query_devices()
-            hostapis = sd.query_hostapis()
-
-            # Prefer Windows WASAPI first, then DirectSound, then MME; skip raw WDM-KS driver paths
-            api_priority = {"windows wasapi": 0, "windows directsound": 1, "mme": 2}
-            candidates: list[tuple[int, int, str, str, bool]] = []
-
-            for idx, dev in enumerate(all_devs):
-                if int(dev.get("max_input_channels", 0)) <= 0:
-                    continue
-                name = str(dev.get("name", "")).strip()
-                low = name.lower()
-                if not name or "@system32" in low or "\r" in name or "\n" in name:
-                    continue
-                if any(
-                    skip in low
-                    for skip in (
-                        "asignador de sonido",
-                        "microsoft sound mapper",
-                        "controlador primario",
-                        "primary sound capture",
-                        "mezcla estéreo",
-                        "stereo mix",
-                    )
-                ):
-                    continue
-                api_idx = int(dev.get("hostapi", 0))
-                api_name = hostapis[api_idx]["name"] if 0 <= api_idx < len(hostapis) else ""
-                prio = api_priority.get(api_name.lower(), 9)
-                if prio == 9:
-                    continue
-                candidates.append((prio, idx, name, api_name, idx == default_in))
-
-            candidates.sort(key=lambda item: (item[0], not item[4], item[1]))
-            for _prio, idx, name, api_name, is_def in candidates:
-                norm = name[:26].lower()
-                if norm in seen_names:
-                    continue
-                seen_names.add(norm)
-                devices.append(
-                    {
-                        "index": idx,
-                        "name": name,
-                        "api": api_name,
-                        "is_default": is_def,
-                    }
-                )
+            default_in = _default_input_index()
+            return select_voice_input_devices(
+                sd.query_devices(),
+                sd.query_hostapis(),
+                default_in=default_in,
+                can_open_fn=lambda idx: _can_open_input(
+                    idx,
+                    sample_rate=self.SAMPLE_RATE,
+                    channels=self.CHANNELS,
+                ),
+            )
         except Exception:
-            pass
-        return devices
+            return []
 
     def start(self, device_index: int | None = None) -> dict[str, Any]:
         """Begin non-blocking microphone capture."""
@@ -112,13 +207,18 @@ class VoiceDictationEngine:
                 self._level = 0.55 * self._level + 0.45 * scaled
 
             try:
+                target_dev = resolve_voice_input_device(
+                    device_index,
+                    sample_rate=self.SAMPLE_RATE,
+                    channels=self.CHANNELS,
+                )
                 self._recording = True
                 self._stream = sd.InputStream(
                     samplerate=self.SAMPLE_RATE,
                     channels=self.CHANNELS,
                     dtype="int16",
                     blocksize=800,
-                    device=device_index,
+                    device=target_dev,
                     callback=_audio_cb,
                 )
                 self._stream.start()

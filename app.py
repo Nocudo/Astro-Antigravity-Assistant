@@ -1189,6 +1189,69 @@ def run_self_test() -> int:
     devs = ve.list_input_devices()
     print(f"[OK] Microphones pre-cached ({len(devs)}): {[d['name'] for d in devs]}")
 
+    # Verify every listed microphone actually opens cleanly at 16 kHz and never gets hijacked by BOMGE guitar input
+    import sounddevice as sd
+    from backend.audio_input import resolve_preferred_voice_device, select_voice_input_devices
+
+    assert len(devs) >= 1, "Expected at least one usable 16 kHz microphone on this PC"
+    assert any(d.get("is_default") for d in devs), f"Expected active default microphone flagged in {devs}"
+    for d in devs:
+        sd.check_input_settings(device=d["index"], samplerate=ve.SAMPLE_RATE, channels=ve.CHANNELS, dtype="int16")
+
+    fake_apis = [
+        {"name": "MME", "default_input_device": 1},
+        {"name": "Windows DirectSound", "default_input_device": 7},
+        {"name": "Windows WASAPI", "default_input_device": 14},
+    ]
+    fake_devs = [
+        {"name": "Asignador de sonido Microsoft - Input", "hostapi": 0, "max_input_channels": 2},
+        {"name": "Micrófono (2- BOMGE USB Audio D", "hostapi": 0, "max_input_channels": 2},
+        {"name": "Micrófono (Realtek(R) Audio)", "hostapi": 0, "max_input_channels": 2},
+        {"name": "Micrófono (2- BOMGE USB Audio Device)", "hostapi": 2, "max_input_channels": 2},
+        {"name": "Micrófono (Realtek(R) Audio)", "hostapi": 2, "max_input_channels": 2},
+    ]
+    # Simulate Windows WASAPI rejecting 16 kHz while MME accepts 16 kHz
+    listed_fake = select_voice_input_devices(
+        fake_devs,
+        fake_apis,
+        default_in=1,
+        can_open_fn=lambda idx: fake_devs[idx]["hostapi"] != 2,
+    )
+    assert all(item["api"] == "MME" for item in listed_fake), f"Must skip 16kHz-incompatible WASAPI: {listed_fake}"
+    picked_auto = resolve_preferred_voice_device(
+        fake_devs,
+        fake_apis,
+        default_in=1,
+        explicit_device=None,
+        can_open_fn=lambda idx: fake_devs[idx]["hostapi"] != 2,
+    )
+    assert picked_auto == 2, f"Must prefer Realtek voice mic over BOMGE guitar input (got {picked_auto})"
+    assert resolve_preferred_voice_device(
+        fake_devs,
+        fake_apis,
+        default_in=1,
+        explicit_device=1,
+        can_open_fn=lambda _idx: True,
+    ) == 1, "Explicit user device selection must always be honored"
+    only_bomge = [fake_devs[1]]
+    assert resolve_preferred_voice_device(
+        only_bomge,
+        fake_apis,
+        default_in=0,
+        explicit_device=None,
+        can_open_fn=lambda _idx: True,
+    ) is None, "When BOMGE is the only input device, must fall back to default"
+    print("[OK] 16kHz microphone listing & BOMGE guitar-input avoidance verified")
+
+    # Verify Antigravity cold-launch bridge wait budget allows Electron UI mount
+    from backend.antigravity_bridge import _chat_input_wait_schedule
+
+    warm_tries, warm_sleep = _chat_input_wait_schedule(just_launched=False)
+    cold_tries, cold_sleep = _chat_input_wait_schedule(just_launched=True)
+    assert warm_tries * warm_sleep <= 2.0, f"Warm launch wait should stay fast, got {warm_tries}*{warm_sleep}"
+    assert cold_tries * cold_sleep >= 10.0, f"Cold launch wait must cover Electron startup, got {cold_tries}*{cold_sleep}"
+    print("[OK] Antigravity cold-launch bridge wait schedule verified")
+
     # Verify Astro voice commands & TTS & Vosk model
     assert parse_voice_command("Astro revisa los logs")["action"] == "send_prompt"
     assert parse_voice_command("oye astro cómo vas")["action"] == "status"
@@ -1415,6 +1478,9 @@ def run_self_test() -> int:
     assert ok_prefix_fb is not None and ok_prefix_fb[0] is True
     ok_bare_fb = wake_probe._match_wake_fallback([], "", 0.018, 0.004, 0.85, 0.95, True)
     assert ok_bare_fb is not None and ok_bare_fb[0] is True
+    ok_hola_trop = wake_probe._match_wake_fallback(["hola", "trop"], "hola trop", 0.15, 0.004, 0.85, 1.00, True)
+    assert ok_hola_trop is not None and ok_hola_trop[0] is True
+    assert wake_probe._match_wake_fallback(["hola", "trop"], "hola trop", 0.15, 0.004, 0.85, 0.70, True) is None
     print("[OK] WakeWordAssistant 60Hz hum filter, far-field AGC, stream gain, ring budget, and fallback guards verified")
 
     # Verify command VAD hysteresis, extended pause/max budgets, and peak-safe command PCM normalization
