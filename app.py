@@ -1210,6 +1210,42 @@ def run_self_test() -> int:
     assert parse_voice_command("Astro continuamos en este chat revisa esto")["action"] == "send_current"
     assert parse_voice_command("Astro continuemos en ese chat prueba")["action"] == "send_current"
     assert parse_voice_command("Astro continuamos con el proyecto")["action"] == "send_prompt"
+
+    # Daniel music routing assertions (must target Daniel's Chrome Profile + YouTube rock, never YouTube Music)
+    for music_phrase in (
+        "Astro pon música",
+        "Astro ponme música por favor",
+        "Astro abre música",
+        "Astro pon música de rock",
+        "Astro pon una lista de música de rock en español e inglés",
+        "Astro pon música en YouTube",
+        "Astro abre YouTube y pon música de rock",
+    ):
+        parsed_music = parse_voice_command(music_phrase)
+        assert parsed_music["action"] == "open_app", f"Expected open_app for {music_phrase!r}, got {parsed_music}"
+        assert parsed_music["app_query"] == "musica_daniel", (
+            f"Expected musica_daniel for {music_phrase!r}, got {parsed_music}"
+        )
+
+    yt_other = parse_voice_command("Astro busca tutorial de guitarra en YouTube")
+    assert yt_other["action"] == "open_app" and yt_other["app_query"].lower() == "youtube"
+    assert yt_other["search_query"] == "tutorial de guitarra"
+
+    spotify_cmd = parse_voice_command("Astro abre Spotify")
+    assert spotify_cmd["action"] == "open_app" and spotify_cmd["display"] == "Spotify"
+
+    yt_music_cmd = parse_voice_command("Astro abre YouTube Music")
+    assert yt_music_cmd["action"] == "open_app" and yt_music_cmd["display"] == "YouTube Music"
+
+    rule_cfg = parse_voice_command("Astro cada vez que te pida música abre Chrome y YouTube")
+    assert rule_cfg["action"] == "send_prompt", f"Rule definition must go to Antigravity, got {rule_cfg}"
+
+    from backend.app_launcher import resolve_app
+
+    daniel_spec = resolve_app("musica_daniel")
+    assert daniel_spec is not None and daniel_spec["kind"] == "daniel_youtube_rock", (
+        f"Expected daniel_youtube_rock spec on MIGUEL2, got {daniel_spec}"
+    )
     print("[OK] Astro voice command parser assertions passed")
 
     tts = SpeechSynthesizer()

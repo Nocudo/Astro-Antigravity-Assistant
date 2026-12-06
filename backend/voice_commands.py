@@ -9,11 +9,19 @@ from typing import Any
 from backend.app_launcher import resolve_app
 
 _AI_TASK_HINT_RE = re.compile(
-    r"\b(?:resume|resumen|analiza|explica|corrige|arregla|programa|crea|escribe|archivo|codigo|script|servidor|proyecto|bug|error|descarga|traduce|compara|refactoriza)\b",
+    r"\b(?:resume|resumen|analiza|explica|corrige|arregla|programa|crea|escribe|archivo|codigo|script|servidor|proyecto|bug|error|descarga|traduce|compara|refactoriza|configura|guarda|recuerda|cada vez)\b",
     re.IGNORECASE,
 )
 _GENERIC_MUSIC_QUERY_RE = re.compile(
     r"^(?:la\s+|una?\s+|algo\s+de\s+)?m[uú]sica(?:\s+por\s+favor)?$",
+    re.IGNORECASE,
+)
+_DANIEL_MUSIC_INTENT_RE = re.compile(
+    r"^(?:(?:pon|pone|ponme|abre|abreme|abrir|inicia|lanza|reproduce|escucha|escuchar)\s+)?"
+    r"(?:(?:el|la|mi|algo\s+de|una?\s+lista\s+de)\s+)*"
+    r"(?:m[uú]sica(?:\s+(?:de\s+)?rock(?:\s+(?:variado|en\s+espanol|en\s+ingles|e\s+ingles|y\s+en\s+ingles|y\s+en\s+espanol))*)?"
+    r"|rock(?:\s+(?:variado|en\s+espanol|en\s+ingles|e\s+ingles|y\s+en\s+ingles|y\s+en\s+espanol))*)"
+    r"(?:\s+(?:en\s+)?(?:youtube|google|chrome|google\s+chrome))?(?:\s+por\s+favor)?$",
     re.IGNORECASE,
 )
 
@@ -179,8 +187,22 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
     return {"action": "send_prompt", "prompt": stripped, "target_hint": ""}
 
 
+def _is_daniel_rock_music_request(norm_clean: str, app_query: str = "", search_query: str = "") -> bool:
+    """Return True when the utterance asks for music/rock without targeting Spotify or YouTube Music."""
+    if any(other in norm_clean for other in ("spotify", "youtube music", "yt music", "reproductor")):
+        return False
+    if _DANIEL_MUSIC_INTENT_RE.match(norm_clean):
+        return True
+    norm_app = _normalize(app_query)
+    norm_search = _normalize(search_query)
+    if norm_app in ("youtube", "chrome", "google chrome", "google"):
+        if not norm_search or _DANIEL_MUSIC_INTENT_RE.match(norm_search):
+            return any(tok in norm_clean for tok in ("musica", "rock"))
+    return False
+
+
 def match_open_app_command(stripped: str) -> dict[str, Any] | None:
-    """Detect requests to open standalone local/web apps (e.g. YouTube, YouTube Music, WhatsApp)."""
+    """Detect requests to open standalone local/web apps (e.g. YouTube, Daniel's rock music, WhatsApp)."""
     clean = (stripped or "").strip().rstrip(".!?")
     if not clean:
         return None
@@ -203,7 +225,7 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
             search_query = ""
     else:
         m_open_and_play = re.match(
-            r"^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+(.+?)\s+y\s+(?:pon|pone|reproduce|busca)\s+(.+)$",
+            r"^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+(.+?)\s+y\s+(?:pon|pone|ponme|reproduce|busca)\s+(.+)$",
             clean,
             flags=re.IGNORECASE,
         )
@@ -212,17 +234,18 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
             search_query = m_open_and_play.group(2).strip()
             if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
                 search_query = ""
-        elif re.match(r"^(?:pon|pone|ponme|reproduce|escucha)\s+(?:la\s+|algo\s+de\s+)?m[uú]sica(?:\s+por\s+favor)?$", norm_clean):
-            app_query = "youtube music"
-            search_query = ""
         else:
             m_direct = re.match(
-                r"^(?:abre|abrir|abreme|lanza|inicia|ejecuta|pon|pone|ponme)\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
+                r"^(?:abre|abrir|abreme|lanza|inicia|ejecuta|pon|pone|ponme|reproduce|escucha)\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
                 clean,
                 flags=re.IGNORECASE,
             )
             if m_direct:
                 app_query = m_direct.group(1).strip()
+
+    if _is_daniel_rock_music_request(norm_clean, app_query=app_query, search_query=search_query):
+        app_query = "musica_daniel"
+        search_query = clean
 
     if not app_query:
         return None

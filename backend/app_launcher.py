@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -309,6 +310,71 @@ def _find_catalog_entry(norm_query: str) -> dict[str, Any] | None:
     return None
 
 
+_MUSICA_RESOLVER_PATH = (
+    Path.home() / ".gemini" / "config" / "skills" / "musica" / "scripts" / "resolve_rock_playlist.py"
+)
+
+
+def _load_musica_resolver() -> Any | None:
+    import sys
+
+    sys_modules_key = "daniel_musica_resolver"
+    cached = sys.modules.get(sys_modules_key)
+    if cached is not None:
+        return cached
+    if not _MUSICA_RESOLVER_PATH.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(sys_modules_key, _MUSICA_RESOLVER_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[sys_modules_key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _resolve_daniel_music_spec(search_query: str = "") -> dict[str, Any] | None:
+    try:
+        resolver = _load_musica_resolver()
+    except Exception:
+        return None
+    if resolver is None or not resolver.has_daniel_chrome_profile():
+        return None
+    chrome_exe = resolver.resolve_chrome_executable()
+    if not chrome_exe or not Path(chrome_exe).is_file():
+        browser = find_chromium_browser()
+        if browser is None:
+            return None
+        chrome_exe = str(browser)
+    return {
+        "display": "YouTube Rock (Daniel)",
+        "kind": "daniel_youtube_rock",
+        "target": chrome_exe,
+        "args": [],
+        "search_query": search_query,
+    }
+
+
+def _launch_daniel_youtube_rock(spec: dict[str, Any]) -> dict[str, Any]:
+    resolver = _load_musica_resolver()
+    if resolver is None:
+        return {"ok": False, "error": "No encontré el selector de listas de rock."}
+    res = resolver.resolve_rock_selection(
+        query=str(spec.get("search_query") or ""),
+        fetcher=lambda u: resolver.fetch_html(u, timeout_sec=3.0),
+    )
+    subprocess.Popen(
+        [res["chrome_executable"], f"--profile-directory={res['profile_dir']}", res["url"]],
+        close_fds=True,
+    )
+    return {
+        "ok": True,
+        "display": spec["display"],
+        "kind": "daniel_youtube_rock",
+        "message": "Abriendo YouTube en tu Chrome de Daniel con música de rock",
+    }
+
+
 def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None:
     """Resolve an app name + optional search query into a standalone launcher spec (never Antigravity internal)."""
     norm_q = normalize_app_text(app_query)
@@ -316,6 +382,13 @@ def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None
         return None
 
     clean_search = (search_query or "").strip()
+    if norm_q in ("musica_daniel", "musica daniel", "rock daniel"):
+        daniel_spec = _resolve_daniel_music_spec(clean_search)
+        if daniel_spec is not None:
+            return daniel_spec
+        norm_q = "youtube music"
+        clean_search = ""
+
     shortcuts = _scan_shortcuts()
     browser = find_chromium_browser()
     entry = _find_catalog_entry(norm_q)
@@ -409,6 +482,8 @@ def launch_local_app(app_query: str, search_query: str = "") -> dict[str, Any]:
     display = spec["display"]
 
     try:
+        if kind == "daniel_youtube_rock":
+            return _launch_daniel_youtube_rock(spec)
         if kind in ("shortcut", "uri"):
             os.startfile(target)
         elif kind == "uwp":
