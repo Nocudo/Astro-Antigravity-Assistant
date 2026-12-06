@@ -212,45 +212,52 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
 
     app_query = ""
     search_query = ""
+    auto_play = False
 
     m_in_app = re.match(
-        r"^(?:pon|pone|ponme|reproduce|busca|buscar|escucha|escuchar)\s+(.+?)\s+en\s+(.+)$",
+        r"^(pon|pone|ponme|reproduce|busca|buscar|escucha|escuchar)\s+(.+?)\s+en\s+(.+)$",
         clean,
         flags=re.IGNORECASE,
     )
     if m_in_app:
-        search_query = m_in_app.group(1).strip()
-        app_query = re.sub(r"^(?:el|la|los|las)\s+", "", m_in_app.group(2).strip(), flags=re.IGNORECASE)
+        verb = m_in_app.group(1).strip().lower()
+        auto_play = verb in ("pon", "pone", "ponme", "reproduce", "escucha", "escuchar")
+        search_query = m_in_app.group(2).strip()
+        app_query = re.sub(r"^(?:el|la|los|las)\s+", "", m_in_app.group(3).strip(), flags=re.IGNORECASE)
         if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
             search_query = ""
     else:
         m_open_and_play = re.match(
-            r"^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+(.+?)\s+y\s+(?:pon|pone|ponme|reproduce|busca)\s+(.+)$",
+            r"^(?:abre|abrir|abreme|inicia|lanza|ejecuta)\s+(.+?)\s+y\s+(pon|pone|ponme|reproduce|busca)\s+(.+)$",
             clean,
             flags=re.IGNORECASE,
         )
         if m_open_and_play:
             app_query = re.sub(r"^(?:el|la)\s+", "", m_open_and_play.group(1).strip(), flags=re.IGNORECASE)
-            search_query = m_open_and_play.group(2).strip()
+            auto_play = m_open_and_play.group(2).strip().lower() != "busca"
+            search_query = m_open_and_play.group(3).strip()
             if _GENERIC_MUSIC_QUERY_RE.match(_normalize(search_query)):
                 search_query = ""
         else:
             m_direct = re.match(
-                r"^(?:abre|abrir|abreme|lanza|inicia|ejecuta|pon|pone|ponme|reproduce|escucha)\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
+                r"^(abre|abrir|abreme|lanza|inicia|ejecuta|pon|pone|ponme|reproduce|escucha)\s+(?:la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?|el\s+|la\s+)?(.+?)(?:\s+por\s+favor)?$",
                 clean,
                 flags=re.IGNORECASE,
             )
             if m_direct:
-                app_query = m_direct.group(1).strip()
+                verb = m_direct.group(1).strip().lower()
+                auto_play = verb in ("pon", "pone", "ponme", "reproduce", "escucha")
+                app_query = m_direct.group(2).strip()
 
     if _is_daniel_rock_music_request(norm_clean, app_query=app_query, search_query=search_query):
         app_query = "musica_daniel"
         search_query = clean
+        auto_play = True
 
     if not app_query:
         return None
 
-    resolved = resolve_app(app_query, search_query=search_query)
+    resolved = resolve_app(app_query, search_query=search_query, auto_play=auto_play)
     if resolved is None:
         return None
 
@@ -260,6 +267,7 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
         "target_hint": "",
         "app_query": app_query,
         "search_query": search_query,
+        "auto_play": auto_play,
         "display": resolved["display"],
     }
 

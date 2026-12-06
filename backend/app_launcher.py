@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -10,8 +11,9 @@ import subprocess
 import time
 import unicodedata
 import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def normalize_app_text(text: str) -> str:
@@ -375,7 +377,159 @@ def _launch_daniel_youtube_rock(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None:
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _fetch_html(url: str, timeout_sec: float = 3.5) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _BROWSER_UA,
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def _decode_ytm_search_json(html: str) -> dict[str, Any] | None:
+    match = re.search(r"initialData\.push\(\{path:\s*'\\/search'.*?data:\s*'((?:\\.|[^'\\])*)'\}\)", html)
+    if not match:
+        return None
+    try:
+        escaped = re.sub(r"\\x([0-9a-fA-F]{2})", r"\\u00\1", match.group(1).replace("\\'", "'").replace('"', '\\"'))
+        inner = json.loads(f'"{escaped}"')
+        parsed = json.loads(inner)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _decode_yt_initial_data(html: str) -> dict[str, Any] | None:
+    marker = "var ytInitialData = "
+    pos = html.find(marker)
+    if pos == -1:
+        return None
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(html, pos + len(marker))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _collect_media_endpoints(data: dict[str, Any]) -> list[tuple[str, str | None, str | None]]:
+    found: list[tuple[str, str | None, str | None]] = []
+
+    def walk(node: Any) -> None:
+        if len(found) >= 12:
+            return
+        if isinstance(node, dict):
+            we = node.get("watchEndpoint")
+            if isinstance(we, dict) and we.get("videoId"):
+                found.append(("watch", str(we["videoId"]), str(we.get("playlistId") or "") or None))
+                return
+            wpe = node.get("watchPlaylistEndpoint")
+            if isinstance(wpe, dict) and wpe.get("playlistId"):
+                found.append(("playlist", None, str(wpe["playlistId"])))
+                return
+            vr = node.get("videoRenderer")
+            if isinstance(vr, dict) and vr.get("videoId"):
+                found.append(("watch", str(vr["videoId"]), None))
+                return
+            lvm = node.get("lockupViewModel")
+            if isinstance(lvm, dict) and lvm.get("contentId"):
+                cid = str(lvm["contentId"])
+                if len(cid) == 11 and not cid.startswith("PL"):
+                    found.append(("watch", cid, None))
+                return
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(data)
+    return found
+
+
+def _first_playlist_video(playlist_id: str, fetcher: Callable[[str], str]) -> str | None:
+    try:
+        pl_html = fetcher(f"https://www.youtube.com/playlist?list={playlist_id}")
+        pl_data = _decode_yt_initial_data(pl_html)
+        if not pl_data:
+            return None
+        for kind, vid, _ in _collect_media_endpoints(pl_data):
+            if kind == "watch" and vid:
+                return vid
+    except Exception:
+        return None
+    return None
+
+
+def _pick_watch_url_from_endpoints(
+    endpoints: list[tuple[str, str | None, str | None]],
+    base_host: str,
+    radio_prefix: str,
+    fetcher: Callable[[str], str],
+) -> str | None:
+    for kind, vid, pid in endpoints:
+        if kind == "playlist" and pid and not pid.startswith("RDAT"):
+            first_vid = _first_playlist_video(pid, fetcher)
+            if first_vid:
+                return f"{base_host}/watch?v={first_vid}&list={pid}"
+        if kind == "watch" and vid:
+            list_id = pid or f"{radio_prefix}{vid}"
+            return f"{base_host}/watch?v={vid}&list={list_id}"
+    return None
+
+
+def _resolve_media_autoplay_url(
+    search_query: str,
+    service: str = "youtube_music",
+    fetcher: Callable[[str], str] = _fetch_html,
+) -> str:
+    """Resolve a direct watch?v=...&list=... URL so YouTube / YouTube Music starts playing immediately."""
+    clean_q = (search_query or "").strip() or "Rock clásico en español e inglés"
+    encoded_q = urllib.parse.quote_plus(clean_q)
+    is_ytm = service == "youtube_music"
+    base_host = "https://music.youtube.com" if is_ytm else "https://www.youtube.com"
+    radio_prefix = "RDAMVM" if is_ytm else "RD"
+    fallback_url = (
+        f"https://music.youtube.com/search?q={encoded_q}"
+        if is_ytm
+        else f"https://www.youtube.com/results?search_query={encoded_q}"
+    )
+
+    if is_ytm:
+        try:
+            ytm_data = _decode_ytm_search_json(fetcher(f"https://music.youtube.com/search?q={encoded_q}"))
+            if ytm_data:
+                picked = _pick_watch_url_from_endpoints(
+                    _collect_media_endpoints(ytm_data), base_host, radio_prefix, fetcher
+                )
+                if picked:
+                    return picked
+        except Exception:
+            pass
+
+    try:
+        yt_data = _decode_yt_initial_data(fetcher(f"https://www.youtube.com/results?search_query={encoded_q}"))
+        if yt_data:
+            picked = _pick_watch_url_from_endpoints(
+                _collect_media_endpoints(yt_data), base_host, radio_prefix, fetcher
+            )
+            if picked:
+                return picked
+    except Exception:
+        pass
+
+    return fallback_url
+
+
+def resolve_app(app_query: str, search_query: str = "", auto_play: bool = False) -> dict[str, Any] | None:
     """Resolve an app name + optional search query into a standalone launcher spec (never Antigravity internal)."""
     norm_q = normalize_app_text(app_query)
     if not norm_q or len(norm_q) < 2:
@@ -388,6 +542,7 @@ def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None
             return daniel_spec
         norm_q = "youtube music"
         clean_search = ""
+        auto_play = True
 
     shortcuts = _scan_shortcuts()
     browser = find_chromium_browser()
@@ -395,6 +550,17 @@ def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None
 
     if entry is not None:
         display = str(entry["display"])
+        if auto_play and display in ("YouTube Music", "YouTube") and browser is not None:
+            service = "youtube_music" if display == "YouTube Music" else "youtube"
+            label = f"{display}: {clean_search[:32]}" if clean_search else display
+            return {
+                "display": label,
+                "kind": f"{service}_autoplay",
+                "target": str(browser),
+                "args": [],
+                "search_query": clean_search,
+                "service": service,
+            }
         if clean_search and entry.get("search_url") and browser is not None:
             url = str(entry["search_url"]).format(q=urllib.parse.quote_plus(clean_search))
             return {
@@ -470,9 +636,9 @@ def resolve_app(app_query: str, search_query: str = "") -> dict[str, Any] | None
     return None
 
 
-def launch_local_app(app_query: str, search_query: str = "") -> dict[str, Any]:
+def launch_local_app(app_query: str, search_query: str = "", auto_play: bool = False) -> dict[str, Any]:
     """Launch the resolved application in its own standalone window (never inside Antigravity)."""
-    spec = resolve_app(app_query, search_query=search_query)
+    spec = resolve_app(app_query, search_query=search_query, auto_play=auto_play)
     if spec is None:
         return {"ok": False, "error": f"No encontré la aplicación «{app_query}»."}
 
@@ -484,6 +650,18 @@ def launch_local_app(app_query: str, search_query: str = "") -> dict[str, Any]:
     try:
         if kind == "daniel_youtube_rock":
             return _launch_daniel_youtube_rock(spec)
+        if kind in ("youtube_music_autoplay", "youtube_autoplay"):
+            url = _resolve_media_autoplay_url(
+                str(spec.get("search_query") or ""),
+                service=str(spec.get("service") or "youtube_music"),
+            )
+            subprocess.Popen([target, f"--app={url}"], close_fds=True)
+            return {
+                "ok": True,
+                "display": display,
+                "kind": kind,
+                "message": f"Reproduciendo {display}",
+            }
         if kind in ("shortcut", "uri"):
             os.startfile(target)
         elif kind == "uwp":

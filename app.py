@@ -715,6 +715,7 @@ class AssistantApp:
             res = launch_local_app(
                 cmd.get("app_query") or "",
                 search_query=cmd.get("search_query") or "",
+                auto_play=bool(cmd.get("auto_play")),
             )
             LOG.info("Astro local app launch: %s -> %s", cmd.get("display"), res)
             if res.get("ok"):
@@ -1246,6 +1247,54 @@ def run_self_test() -> int:
     assert daniel_spec is not None and daniel_spec["kind"] == "daniel_youtube_rock", (
         f"Expected daniel_youtube_rock spec on MIGUEL2, got {daniel_spec}"
     )
+
+    ytm_play = parse_voice_command("Astro pon Rock clásico en YouTube music")
+    assert ytm_play["action"] == "open_app" and ytm_play.get("auto_play") is True, (
+        f"Expected auto_play=True for YouTube Music play request, got {ytm_play}"
+    )
+    ytm_play_spec = resolve_app(
+        ytm_play["app_query"],
+        search_query=ytm_play["search_query"],
+        auto_play=bool(ytm_play.get("auto_play")),
+    )
+    assert ytm_play_spec is not None and ytm_play_spec["kind"] == "youtube_music_autoplay", (
+        f"Expected youtube_music_autoplay spec, got {ytm_play_spec}"
+    )
+
+    ytm_search = parse_voice_command("Astro busca Rock clásico en YouTube music")
+    assert ytm_search["action"] == "open_app" and ytm_search.get("auto_play") is False
+    ytm_search_spec = resolve_app(
+        ytm_search["app_query"],
+        search_query=ytm_search["search_query"],
+        auto_play=bool(ytm_search.get("auto_play")),
+    )
+    assert ytm_search_spec is not None and ytm_search_spec["kind"] == "chrome_app"
+    assert "/search?q=" in ytm_search_spec["args"][0]
+
+    ytm_generic = parse_voice_command("Astro pon música en YouTube music")
+    assert ytm_generic["action"] == "open_app" and ytm_generic.get("auto_play") is True
+    ytm_generic_spec = resolve_app(
+        ytm_generic["app_query"],
+        search_query=ytm_generic["search_query"],
+        auto_play=bool(ytm_generic.get("auto_play")),
+    )
+    assert ytm_generic_spec is not None and ytm_generic_spec["kind"] == "youtube_music_autoplay"
+
+    yt_artist_play = parse_voice_command("Astro pon Soda Stereo en YouTube")
+    assert yt_artist_play["action"] == "open_app" and yt_artist_play.get("auto_play") is True
+    yt_artist_spec = resolve_app(
+        yt_artist_play["app_query"],
+        search_query=yt_artist_play["search_query"],
+        auto_play=bool(yt_artist_play.get("auto_play")),
+    )
+    assert yt_artist_spec is not None and yt_artist_spec["kind"] == "youtube_autoplay"
+
+    from backend.app_launcher import _resolve_media_autoplay_url
+
+    ytm_url = _resolve_media_autoplay_url("Rock clásico", service="youtube_music")
+    assert ytm_url.startswith("https://music.youtube.com/watch?v="), f"Expected direct YT Music watch URL, got {ytm_url}"
+    yt_url = _resolve_media_autoplay_url("Soda Stereo De Música Ligera", service="youtube")
+    assert yt_url.startswith("https://www.youtube.com/watch?v="), f"Expected direct YT watch URL, got {yt_url}"
     print("[OK] Astro voice command parser assertions passed")
 
     tts = SpeechSynthesizer()
