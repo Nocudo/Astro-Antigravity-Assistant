@@ -1244,13 +1244,165 @@ def run_self_test() -> int:
     print("[OK] 16kHz microphone listing & BOMGE guitar-input avoidance verified")
 
     # Verify Antigravity cold-launch bridge wait budget allows Electron UI mount
-    from backend.antigravity_bridge import _chat_input_wait_schedule
+    from backend.antigravity_bridge import (
+        _chat_input_wait_schedule,
+        _ensure_uia_ready,
+        _find_new_convo_button,
+        _read_chat_input_text,
+    )
 
     warm_tries, warm_sleep = _chat_input_wait_schedule(just_launched=False)
     cold_tries, cold_sleep = _chat_input_wait_schedule(just_launched=True)
     assert warm_tries * warm_sleep <= 2.0, f"Warm launch wait should stay fast, got {warm_tries}*{warm_sleep}"
     assert cold_tries * cold_sleep >= 10.0, f"Cold launch wait must cover Electron startup, got {cold_tries}*{cold_sleep}"
-    print("[OK] Antigravity cold-launch bridge wait schedule verified")
+
+    # Verify Chromium UIA stale CurrentValue vs live DocumentRange resolution
+    class _FakeTextRange:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def GetText(self, _limit: int = -1) -> str:
+            return self._text
+
+    class _FakeTextIface:
+        def __init__(self, text: str) -> None:
+            self.DocumentRange = _FakeTextRange(text)
+
+    class _FakeValIface:
+        def __init__(self, val: str) -> None:
+            self.CurrentValue = val
+
+    class _FakeComposer:
+        def __init__(self, val: str, doc_text: str | None) -> None:
+            self.iface_value = _FakeValIface(val)
+            if doc_text is not None:
+                self.iface_text = _FakeTextIface(doc_text)
+
+    assert _read_chat_input_text(_FakeComposer("xz", "\n")) == "", "Cleared DocumentRange must override stale CurrentValue"
+    assert _read_chat_input_text(_FakeComposer("", "Abre modo guitarra\n")) == "Abre modo guitarra"
+    assert _read_chat_input_text(_FakeComposer("hola", None)) == "hola"
+
+    # Verify lazy Chromium UIA wake-up runs unfiltered descendants() + non-zero alpha escalation when filtered controls are empty
+    class _FakeRect:
+        def __init__(self, l: int, t: int, r: int, b: int) -> None:
+            self.left, self.top, self.right, self.bottom = l, t, r, b
+
+        def width(self) -> int:
+            return self.right - self.left
+
+        def height(self) -> int:
+            return self.bottom - self.top
+
+    class _FakeInfo:
+        def __init__(self, control_type: str, class_name: str = "", automation_id: str = "") -> None:
+            self.control_type = control_type
+            self.class_name = class_name
+            self.automation_id = automation_id
+
+    class _FakeElem:
+        def __init__(self, text: str, ctype: str, rect: _FakeRect, cls: str = "") -> None:
+            self._text = text
+            self.element_info = _FakeInfo(ctype, class_name=cls)
+            self._rect = rect
+
+        def window_text(self) -> str:
+            return self._text
+
+        def rectangle(self) -> _FakeRect:
+            return self._rect
+
+        def is_enabled(self) -> bool:
+            return True
+
+    class _FakeLazyWin:
+        def __init__(self, require_non_zero_alpha: bool = False) -> None:
+            self.unfiltered_calls = 0
+            self.alpha_escalated = False
+            self.require_non_zero_alpha = require_non_zero_alpha
+            self.woken = False
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            ctype = kwargs.get("control_type")
+            if ctype is None:
+                self.unfiltered_calls += 1
+                if not self.require_non_zero_alpha or self.alpha_escalated:
+                    self.woken = True
+                    return [
+                        _FakeElem("New Conversation", "Button", _FakeRect(8, 38, 46, 62)),
+                        _FakeElem("Message input", "ComboBox", _FakeRect(289, 921, 1240, 961)),
+                    ]
+                return []
+            if not self.woken:
+                # Include unrelated window button before RootWebArea wakes to ensure it does not short-circuit
+                if ctype == "Button":
+                    return [_FakeElem("Minimize", "Button", _FakeRect(1184, 1, 1212, 29))]
+                return []
+            if ctype == "Button":
+                return [_FakeElem("New Conversation", "Button", _FakeRect(8, 38, 46, 62))]
+            if ctype == "ComboBox":
+                return [_FakeElem("Message input", "ComboBox", _FakeRect(289, 921, 1240, 961))]
+            return []
+
+    class _FakeSession:
+        def __init__(self, win: _FakeLazyWin) -> None:
+            self.was_iconic = True
+            self.win = win
+            self.alpha_calls = 0
+
+        def reassert_background(self) -> None:
+            pass
+
+        def ensure_non_zero_alpha(self) -> None:
+            self.alpha_calls += 1
+            self.win.alpha_escalated = True
+
+    lazy_win = _FakeLazyWin(require_non_zero_alpha=True)
+    lazy_session = _FakeSession(lazy_win)
+    assert _ensure_uia_ready(0, lazy_win, (0, 0, 1280, 1020), lazy_session, notify_fn=lambda _h: None)
+    assert lazy_win.unfiltered_calls >= 1 and lazy_session.alpha_calls == 1
+
+    # Verify Hyperlink fallback for New Conversation
+    class _FakeHyperlinkWin:
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            if kwargs.get("control_type") == "Hyperlink":
+                return [_FakeElem("New Conversation", "Hyperlink", _FakeRect(8, 70, 248, 102))]
+            return []
+
+    assert _find_new_convo_button(_FakeHyperlinkWin(), (0, 0, 1280, 1020)) is not None
+
+    # Verify foreground recovery runs when silent background delivery fails
+    import backend.antigravity_bridge as agy_bridge
+
+    orig_state = agy_bridge._ensure_antigravity_window_state
+    orig_silent = agy_bridge._send_prompt_silent
+    orig_fg = agy_bridge._send_prompt_foreground
+    fg_calls: list[dict[str, Any]] = []
+    try:
+        agy_bridge._ensure_antigravity_window_state = lambda **_kw: (99999, False)
+        agy_bridge._send_prompt_silent = lambda **_kw: (None, True)
+
+        def _fake_fg(**kw: Any) -> dict[str, Any]:
+            fg_calls.append(kw)
+            return {"ok": True, "sent": True, "new_conversation": True, "fallback_clipboard": False, "background": False}
+
+        agy_bridge._send_prompt_foreground = _fake_fg
+        rec_res = agy_bridge.send_prompt_to_antigravity("Abre modo guitarra", new_conversation=True, background=True)
+        assert rec_res.get("ok") is True and len(fg_calls) == 1
+        assert fg_calls[0]["already_clicked_new_convo"] is True
+
+        # Empty prompt boundary and total-failure clipboard fallback
+        empty_res = agy_bridge.send_prompt_to_antigravity("   ", background=True)
+        assert empty_res.get("ok") is False
+
+        agy_bridge._send_prompt_foreground = lambda **_kw: {"ok": False, "new_conversation": False, "fallback_clipboard": True}
+        fail_res = agy_bridge.send_prompt_to_antigravity("Prueba fallo", background=True)
+        assert fail_res.get("ok") is False and fail_res.get("fallback_clipboard") is True
+    finally:
+        agy_bridge._ensure_antigravity_window_state = orig_state
+        agy_bridge._send_prompt_silent = orig_silent
+        agy_bridge._send_prompt_foreground = orig_fg
+
+    print("[OK] Antigravity cold-launch bridge wait schedule & Chromium UIA wake-up verified")
 
     # Verify Astro voice commands & TTS & Vosk model
     assert parse_voice_command("Astro revisa los logs")["action"] == "send_prompt"

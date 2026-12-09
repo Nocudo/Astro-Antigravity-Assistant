@@ -48,12 +48,15 @@ SWP_NOACTIVATE = 0x0010
 
 WM_ACTIVATE = 0x0006
 WM_SETFOCUS = 0x0007
+WM_GETOBJECT = 0x003D
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_CHAR = 0x0102
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
+OBJID_CLIENT = -4
+SMTO_ABORTIFHUNG = 0x0002
 
 STARTF_USESHOWWINDOW = 0x00000001
 
@@ -292,34 +295,58 @@ def _restore_foreground_quietly(target_hwnd: int) -> None:
         pass
 
 
-def _find_render_hwnd(hwnd: int, screen_x: int | None = None, screen_y: int | None = None) -> int:
-    """Locate the Chrome_RenderWidgetHostHWND covering (screen_x, screen_y) inside Antigravity."""
+def _list_render_hwnds(hwnd: int) -> list[tuple[int, wt.RECT]]:
+    """Return all Chrome_RenderWidgetHostHWND children and their screen rects."""
     _ensure_dpi_aware()
     user32 = ctypes.windll.user32
     WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    matches: list[int] = []
-    point_matches: list[int] = []
+    matches: list[tuple[int, wt.RECT]] = []
 
     def _cb(ch: int, _lp: int) -> bool:
         cls = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(ch, cls, 128)
         if cls.value == "Chrome_RenderWidgetHostHWND":
-            matches.append(ch)
-            if screen_x is not None and screen_y is not None:
-                rect = wt.RECT()
-                user32.GetWindowRect(ch, ctypes.byref(rect))
-                if rect.left <= screen_x <= rect.right and rect.top <= screen_y <= rect.bottom:
-                    point_matches.append(ch)
+            rect = wt.RECT()
+            user32.GetWindowRect(ch, ctypes.byref(rect))
+            matches.append((ch, rect))
         return True
 
     user32.EnumChildWindows(hwnd, WNDENUMPROC(_cb), 0)
-    if point_matches:
-        return point_matches[0]
-    return matches[0] if matches else hwnd
+    return matches
+
+
+def _find_render_hwnd(hwnd: int, screen_x: int | None = None, screen_y: int | None = None) -> int:
+    """Locate the Chrome_RenderWidgetHostHWND covering (screen_x, screen_y) inside Antigravity."""
+    entries = _list_render_hwnds(hwnd)
+    if screen_x is not None and screen_y is not None:
+        for ch, rect in entries:
+            if rect.left <= screen_x <= rect.right and rect.top <= screen_y <= rect.bottom:
+                return ch
+    return entries[0][0] if entries else hwnd
+
+
+def _notify_chromium_accessibility(hwnd: int) -> None:
+    """Nudge Chromium/Electron HWND and render hosts with WM_GETOBJECT(OBJID_CLIENT) to wake AXTree."""
+    user32 = ctypes.windll.user32
+    targets = [hwnd, *(ch for ch, _ in _list_render_hwnds(hwnd))]
+    for target in targets:
+        try:
+            res = ctypes.c_size_t()
+            user32.SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                0,
+                OBJID_CLIENT,
+                SMTO_ABORTIFHUNG,
+                220,
+                ctypes.byref(res),
+            )
+        except Exception:
+            continue
 
 
 class _SilentWindowSession:
-    """Temporarily exposes a minimized Chromium window at alpha=0 behind all windows with zero focus steal."""
+    """Temporarily exposes a minimized Chromium window behind all windows with zero focus steal."""
 
     def __init__(self, hwnd: int) -> None:
         self.hwnd = hwnd
@@ -329,6 +356,7 @@ class _SilentWindowSession:
         self.agy_was_fg = False
         self.orig_exstyle = 0
         self.prev_z = 0
+        self._non_zero_alpha = False
 
     def __enter__(self) -> "_SilentWindowSession":
         _ensure_dpi_aware()
@@ -356,10 +384,28 @@ class _SilentWindowSession:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
-            time.sleep(0.28)
+            self._wait_for_render_host()
         elif not self.agy_was_fg:
             u32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.orig_exstyle | WS_EX_NOACTIVATE)
         return self
+
+    def _wait_for_render_host(self, timeout_sec: float = 0.90) -> None:
+        """Wait briefly for minimized Chromium to re-attach Chrome_RenderWidgetHostHWND."""
+        deadline = time.time() + timeout_sec
+        time.sleep(0.24)
+        while time.time() < deadline:
+            if _list_render_hwnds(self.hwnd):
+                break
+            time.sleep(0.06)
+        self.reassert_background()
+
+    def ensure_non_zero_alpha(self) -> None:
+        """Escalate from alpha=0 to visually imperceptible alpha=1 if Chromium withholds UIA at 0."""
+        if not self.was_iconic or self._non_zero_alpha:
+            return
+        self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 1, LWA_ALPHA)
+        self._non_zero_alpha = True
+        self.reassert_background()
 
     def reassert_background(self) -> None:
         """Undo any internal focus/z-order jump triggered by Electron handlers while keeping Antigravity behind/invisible."""
@@ -521,33 +567,96 @@ def _find_new_convo_button(win: Any, win_rect: tuple[int, int, int, int]) -> Any
     w_left, w_top, w_right, _w_bottom = win_rect
     sidebar_max_x = w_left + int((w_right - w_left) * 0.42)
     keywords = ("new conversation", "nueva conversación", "new chat", "nuevo chat")
-    try:
-        btns = win.descendants(control_type="Button")
-    except Exception:
-        return None
     best = None
     best_score = -1
-    for b in btns:
+    for ctype in ("Button", "Hyperlink"):
         try:
-            name = (b.window_text() or "").strip().lower()
-            if not name or not any(k in name for k in keywords):
-                continue
-            r = b.rectangle()
-            if r.width() <= 0 or r.height() <= 0:
-                continue
-            score = 50
-            if name in keywords:
-                score += 30
-            if r.left <= sidebar_max_x:
-                score += 20
-            if r.top <= w_top + 160:
-                score += 20
-            if score > best_score:
-                best_score = score
-                best = b
+            controls = win.descendants(control_type=ctype)
         except Exception:
             continue
+        for b in controls:
+            try:
+                name = (b.window_text() or "").strip().lower()
+                if not name or not any(k in name for k in keywords):
+                    continue
+                r = b.rectangle()
+                if r.width() <= 0 or r.height() <= 0:
+                    continue
+                score = 50 if ctype == "Button" else 35
+                if name in keywords:
+                    score += 30
+                if r.left <= sidebar_max_x:
+                    score += 20
+                if r.top <= w_top + 160:
+                    score += 20
+                if score > best_score:
+                    best_score = score
+                    best = b
+            except Exception:
+                continue
+        if best is not None:
+            break
     return best
+
+
+def _has_uia_controls(win: Any, win_rect: tuple[int, int, int, int]) -> bool:
+    """Return True once Electron's RootWebArea chat or new-conversation controls are populated."""
+    return _find_chat_input(win, win_rect) is not None or _find_new_convo_button(win, win_rect) is not None
+
+
+def _wake_uia_once(hwnd: int, win: Any, notify_fn: Any) -> None:
+    """Nudge Chromium accessibility and run an unfiltered UIA walk to expand WebView -> RootWebArea."""
+    notify_fn(hwnd)
+    try:
+        win.descendants()
+    except Exception:
+        pass
+
+
+def _ensure_uia_ready(
+    hwnd: int,
+    win: Any,
+    win_rect: tuple[int, int, int, int],
+    session: Any = None,
+    notify_fn: Any = None,
+) -> bool:
+    """Wake Chromium's lazy UIA accessibility tree when filtered control searches come back empty."""
+    if _has_uia_controls(win, win_rect):
+        return True
+
+    wake_fn = notify_fn or _notify_chromium_accessibility
+    _wake_uia_once(hwnd, win, wake_fn)
+    time.sleep(0.24)
+    if _has_uia_controls(win, win_rect):
+        return True
+
+    if session is not None and getattr(session, "was_iconic", False):
+        if hasattr(session, "ensure_non_zero_alpha"):
+            session.ensure_non_zero_alpha()
+        time.sleep(0.18)
+        _wake_uia_once(hwnd, win, wake_fn)
+        time.sleep(0.26)
+        if _has_uia_controls(win, win_rect):
+            return True
+
+    return False
+
+
+def _read_chat_input_text(chat_input: Any) -> str:
+    """Read live composer text, preferring TextPattern DocumentRange over stale Chromium ValuePattern."""
+    try:
+        text_iface = getattr(chat_input, "iface_text", None)
+        if text_iface is not None:
+            doc_range = text_iface.DocumentRange
+            if doc_range is not None:
+                raw = str(doc_range.GetText(-1) or "")
+                return raw.replace("\r", "").strip()
+    except Exception:
+        pass
+    try:
+        return str(chat_input.iface_value.CurrentValue or "").strip()
+    except Exception:
+        return ""
 
 
 def _element_has_value_pattern(el: Any) -> bool:
@@ -676,11 +785,7 @@ def _silent_type_and_submit(
     time.sleep(0.24)
     session.reassert_background()
 
-    try:
-        cur_val = str(chat_input.iface_value.CurrentValue or "").strip()
-    except Exception:
-        cur_val = ""
-
+    cur_val = _read_chat_input_text(chat_input)
     expected_probe = clean_prompt.replace("\r\n", " ").replace("\n", " ")[:12].strip().lower()
     if not cur_val or (expected_probe and expected_probe not in cur_val.lower() and len(cur_val) < min(4, len(clean_prompt))):
         u32.PostMessageW(hwnd, WM_ACTIVATE, 0, 0)
@@ -692,8 +797,10 @@ def _silent_type_and_submit(
         return True, False
 
     send_btn = _find_send_button(win, ir)
-    if send_btn is None:
-        time.sleep(0.16)
+    for _ in range(2):
+        if send_btn is not None:
+            break
+        time.sleep(0.12)
         send_btn = _find_send_button(win, ir)
 
     submitted = False
@@ -701,11 +808,8 @@ def _silent_type_and_submit(
         _silent_click_element(hwnd, send_btn)
         time.sleep(0.24)
         session.reassert_background()
-        try:
-            rem_val = str(chat_input.iface_value.CurrentValue or "").strip()
-            submitted = (len(rem_val) == 0) or (expected_probe not in rem_val.lower())
-        except Exception:
-            submitted = True
+        rem_val = _read_chat_input_text(chat_input)
+        submitted = (len(rem_val) == 0) or (expected_probe not in rem_val.lower())
 
     if not submitted:
         if send_btn is not None:
@@ -870,6 +974,7 @@ def open_conversation_in_antigravity(
                 win = _connect_uia_window(hwnd)
                 wr = win.rectangle()
                 win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+                _ensure_uia_ready(hwnd, win, win_rect, session=session)
                 if new_conversation:
                     btn = _find_new_convo_button(win, win_rect)
                     if btn is None:
@@ -891,137 +996,162 @@ def open_conversation_in_antigravity(
     return {"ok": True, "matched": False, "message": "Antigravity enfocado" if focus else "Listo"}
 
 
-def send_prompt_to_antigravity(
-    prompt: str,
-    target_title: str = "",
-    new_conversation: bool = False,
-    auto_send: bool = True,
-    background: bool = True,
-) -> dict[str, Any]:
-    """Send a prompt straight into Antigravity Desktop App without stealing focus when background=True."""
-    clean_prompt = (prompt or "").strip()
-    if not clean_prompt:
-        return {"ok": False, "error": "Escribe o dicta un prompt primero."}
-
-    hwnd, just_launched = _ensure_antigravity_window_state(launch_if_closed=True, start_minimized=background)
-    if not hwnd:
-        return {"ok": False, "error": "No se pudo abrir ni encontrar la ventana de Antigravity."}
-
-    if background:
-        new_convo_clicked = False
-        was_iconic = False
-        try:
-            with _SilentWindowSession(hwnd) as session:
-                was_iconic = session.was_iconic
-                win = _connect_uia_window(hwnd)
-                wr = win.rectangle()
-                win_rect = (wr.left, wr.top, wr.right, wr.bottom)
-
-                if just_launched:
-                    _, win_rect = _wait_for_chat_input(win, win_rect, just_launched=True)
+def _prepare_target_conversation(
+    win: Any,
+    win_rect: tuple[int, int, int, int],
+    new_conversation: bool,
+    target_title: str,
+    silent: bool,
+    hwnd: int,
+    session: Any = None,
+) -> tuple[bool, tuple[int, int, int, int]]:
+    """Open a new conversation or select a target sidebar item cleanly."""
+    new_convo_clicked = False
+    if new_conversation:
+        btn = _find_new_convo_button(win, win_rect)
+        if btn is None:
+            time.sleep(0.25)
+            btn = _find_new_convo_button(win, win_rect)
+        if btn is not None:
+            if silent:
+                _silent_click_element(hwnd, btn)
+                if session is not None:
                     session.reassert_background()
+            else:
+                br = btn.rectangle()
+                _click_screen_point((br.left + br.right) // 2, (br.top + br.bottom) // 2)
+            new_convo_clicked = True
+            time.sleep(0.35)
+            if session is not None:
+                session.reassert_background()
+            wr = win.rectangle()
+            win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+    elif target_title:
+        item = _find_sidebar_item(win, target_title, win_rect)
+        if item is None:
+            time.sleep(0.22)
+            item = _find_sidebar_item(win, target_title, win_rect)
+        if item is not None:
+            if silent:
+                _silent_click_element(hwnd, item)
+                if session is not None:
+                    session.reassert_background()
+            else:
+                ir = item.rectangle()
+                _click_screen_point((ir.left + ir.right) // 2, (ir.top + ir.bottom) // 2)
+                if session is not None:
+                    session.reassert_background()
+            time.sleep(0.30)
+    return new_convo_clicked, win_rect
 
-                if new_conversation:
-                    btn = _find_new_convo_button(win, win_rect)
-                    if btn is None:
-                        time.sleep(0.25)
-                        btn = _find_new_convo_button(win, win_rect)
-                    if btn is not None:
-                        _silent_click_element(hwnd, btn)
-                        new_convo_clicked = True
-                        time.sleep(0.35)
-                        session.reassert_background()
-                        wr = win.rectangle()
-                        win_rect = (wr.left, wr.top, wr.right, wr.bottom)
-                    LOG.info("Antigravity silent bridge new_convo_clicked=%s", new_convo_clicked)
-                elif target_title:
-                    item = _find_sidebar_item(win, target_title, win_rect)
-                    if item is None:
-                        time.sleep(0.22)
-                        item = _find_sidebar_item(win, target_title, win_rect)
-                    if item is not None:
-                        _silent_click_element(hwnd, item)
-                        time.sleep(0.30)
-                        session.reassert_background()
 
+def _send_prompt_silent(
+    hwnd: int,
+    clean_prompt: str,
+    target_title: str,
+    new_conversation: bool,
+    auto_send: bool,
+    just_launched: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Attempt silent background delivery without stealing focus; returns (result_or_none, new_convo_clicked)."""
+    new_convo_clicked = False
+    try:
+        with _SilentWindowSession(hwnd) as session:
+            was_iconic = session.was_iconic
+            win = _connect_uia_window(hwnd)
+            wr = win.rectangle()
+            win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+
+            _ensure_uia_ready(hwnd, win, win_rect, session=session)
+            if just_launched:
+                _, win_rect = _wait_for_chat_input(win, win_rect, just_launched=True)
+                session.reassert_background()
+                _ensure_uia_ready(hwnd, win, win_rect, session=session)
+
+            new_convo_clicked, win_rect = _prepare_target_conversation(
+                win=win,
+                win_rect=win_rect,
+                new_conversation=new_conversation,
+                target_title=target_title,
+                silent=True,
+                hwnd=hwnd,
+                session=session,
+            )
+            if new_conversation:
+                LOG.info("Antigravity silent bridge new_convo_clicked=%s", new_convo_clicked)
+
+            chat_input, win_rect = _wait_for_chat_input(win, win_rect, just_launched=False)
+            if chat_input is None:
+                _ensure_uia_ready(hwnd, win, win_rect, session=session)
                 chat_input, win_rect = _wait_for_chat_input(win, win_rect, just_launched=False)
 
-                if chat_input is not None:
-                    pasted, submitted = _silent_type_and_submit(
-                        hwnd=hwnd,
-                        win=win,
-                        chat_input=chat_input,
-                        clean_prompt=clean_prompt,
-                        auto_send=auto_send,
-                        session=session,
+            if chat_input is not None:
+                pasted, submitted = _silent_type_and_submit(
+                    hwnd=hwnd,
+                    win=win,
+                    chat_input=chat_input,
+                    clean_prompt=clean_prompt,
+                    auto_send=auto_send,
+                    session=session,
+                )
+                if pasted:
+                    LOG.info(
+                        "Antigravity silent bridge pasted=%s sent=%s new_conversation=%s was_iconic=%s",
+                        pasted,
+                        submitted,
+                        bool(new_conversation and new_convo_clicked),
+                        was_iconic,
                     )
-                    if pasted:
-                        LOG.info(
-                            "Antigravity silent bridge pasted=%s sent=%s new_conversation=%s was_iconic=%s",
-                            pasted,
-                            submitted,
-                            bool(new_conversation and new_convo_clicked),
-                            was_iconic,
-                        )
-                        return {
-                            "ok": True,
-                            "sent": submitted,
-                            "new_conversation": bool(new_conversation and new_convo_clicked),
-                            "fallback_clipboard": False,
-                            "background": True,
-                            "message": "Prompt enviado en segundo plano" if submitted else "Prompt pegado en segundo plano",
-                        }
-        except Exception as exc:
-            LOG.warning("Antigravity silent bridge error: %s", exc)
+                    return {
+                        "ok": True,
+                        "sent": submitted,
+                        "new_conversation": bool(new_conversation and new_convo_clicked),
+                        "fallback_clipboard": False,
+                        "background": True,
+                        "message": "Prompt enviado en segundo plano" if submitted else "Prompt pegado en segundo plano",
+                    }, new_convo_clicked
+    except Exception as exc:
+        LOG.warning("Antigravity silent bridge error: %s", exc)
+    return None, new_convo_clicked
 
-        _set_clipboard_text(clean_prompt)
-        LOG.warning("Antigravity silent bridge failed to paste; copied to clipboard (hwnd=%s)", hwnd)
-        return {
-            "ok": False,
-            "sent": False,
-            "new_conversation": bool(new_conversation and new_convo_clicked),
-            "fallback_clipboard": True,
-            "background": True,
-            "error": "No pude escribir en Antigravity en segundo plano (prompt copiado al portapapeles).",
-        }
 
-    # Explicit foreground fallback (only when caller explicitly sets background=False)
+def _send_prompt_foreground(
+    hwnd: int,
+    clean_prompt: str,
+    target_title: str,
+    new_conversation: bool,
+    auto_send: bool,
+    just_launched: bool,
+    already_clicked_new_convo: bool = False,
+    restore_prev_fg: int = 0,
+) -> dict[str, Any]:
+    """Deliver prompt with foreground focus and optionally restore the previous active window."""
     prev_clip = _get_clipboard_text()
     focus_hwnd(hwnd)
     time.sleep(0.18)
 
     chat_input = None
-    new_convo_clicked = False
+    new_convo_clicked = already_clicked_new_convo
     win = None
     try:
         win = _connect_uia_window(hwnd)
         wr = win.rectangle()
         win_rect = (wr.left, wr.top, wr.right, wr.bottom)
+        _ensure_uia_ready(hwnd, win, win_rect)
 
         if just_launched:
             _, win_rect = _wait_for_chat_input(win, win_rect, just_launched=True)
 
-        if new_conversation:
-            btn = _find_new_convo_button(win, win_rect)
-            if btn is None:
-                time.sleep(0.25)
-                btn = _find_new_convo_button(win, win_rect)
-            if btn is not None:
-                br = btn.rectangle()
-                _click_screen_point((br.left + br.right) // 2, (br.top + br.bottom) // 2)
-                new_convo_clicked = True
-                time.sleep(0.35)
-                wr = win.rectangle()
-                win_rect = (wr.left, wr.top, wr.right, wr.bottom)
-        elif target_title:
-            item = _find_sidebar_item(win, target_title, win_rect)
-            if item is None:
-                time.sleep(0.22)
-                item = _find_sidebar_item(win, target_title, win_rect)
-            if item is not None:
-                ir = item.rectangle()
-                _click_screen_point((ir.left + ir.right) // 2, (ir.top + ir.bottom) // 2)
-                time.sleep(0.30)
+        if not already_clicked_new_convo:
+            clicked, win_rect = _prepare_target_conversation(
+                win=win,
+                win_rect=win_rect,
+                new_conversation=new_conversation,
+                target_title=target_title,
+                silent=False,
+                hwnd=hwnd,
+            )
+            new_convo_clicked = clicked
 
         chat_input, win_rect = _wait_for_chat_input(win, win_rect, just_launched=False)
     except Exception as exc:
@@ -1041,17 +1171,14 @@ def send_prompt_to_antigravity(
                 time.sleep(0.15)
                 _send_key_combo(VK_RETURN)
                 time.sleep(0.18)
-                try:
-                    cur_val = str(chat_input.iface_value.CurrentValue or "").strip()
-                    if cur_val and clean_prompt[:20] in cur_val:
-                        send_btn = _find_send_button(win, r) if win is not None else None
-                        if send_btn is not None:
-                            sr = send_btn.rectangle()
-                            _click_screen_point((sr.left + sr.right) // 2, (sr.top + sr.bottom) // 2)
-                        else:
-                            _send_key_combo(VK_RETURN)
-                except Exception:
-                    pass
+                cur_val = _read_chat_input_text(chat_input)
+                if cur_val and clean_prompt[:20] in cur_val:
+                    send_btn = _find_send_button(win, r) if win is not None else None
+                    if send_btn is not None:
+                        sr = send_btn.rectangle()
+                        _click_screen_point((sr.left + sr.right) // 2, (sr.top + sr.bottom) // 2)
+                    else:
+                        _send_key_combo(VK_RETURN)
 
             if prev_clip is not None:
                 def _restore() -> None:
@@ -1059,6 +1186,10 @@ def send_prompt_to_antigravity(
                     _set_clipboard_text(prev_clip)
 
                 threading.Thread(target=_restore, daemon=True).start()
+
+            if restore_prev_fg and restore_prev_fg != hwnd:
+                time.sleep(0.12)
+                _restore_foreground_quietly(restore_prev_fg)
 
             return {
                 "ok": True,
@@ -1079,3 +1210,67 @@ def send_prompt_to_antigravity(
         "background": False,
         "error": "No encontré el cuadro de chat de Antigravity (prompt copiado al portapapeles — presiona Ctrl+V).",
     }
+
+
+def send_prompt_to_antigravity(
+    prompt: str,
+    target_title: str = "",
+    new_conversation: bool = False,
+    auto_send: bool = True,
+    background: bool = True,
+) -> dict[str, Any]:
+    """Send a prompt straight into Antigravity Desktop App without stealing focus when background=True."""
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        return {"ok": False, "error": "Escribe o dicta un prompt primero."}
+
+    hwnd, just_launched = _ensure_antigravity_window_state(launch_if_closed=True, start_minimized=background)
+    if not hwnd:
+        return {"ok": False, "error": "No se pudo abrir ni encontrar la ventana de Antigravity."}
+
+    if background:
+        prev_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        silent_res, new_convo_clicked = _send_prompt_silent(
+            hwnd=hwnd,
+            clean_prompt=clean_prompt,
+            target_title=target_title,
+            new_conversation=new_conversation,
+            auto_send=auto_send,
+            just_launched=just_launched,
+        )
+        if silent_res is not None:
+            return silent_res
+
+        LOG.warning("Antigravity silent bridge failed (hwnd=%s); attempting foreground recovery", hwnd)
+        fg_res = _send_prompt_foreground(
+            hwnd=hwnd,
+            clean_prompt=clean_prompt,
+            target_title=target_title,
+            new_conversation=new_conversation,
+            auto_send=auto_send,
+            just_launched=False,
+            already_clicked_new_convo=new_convo_clicked,
+            restore_prev_fg=prev_fg,
+        )
+        if fg_res.get("ok"):
+            return fg_res
+
+        _set_clipboard_text(clean_prompt)
+        LOG.warning("Antigravity foreground recovery also failed; copied to clipboard (hwnd=%s)", hwnd)
+        return {
+            "ok": False,
+            "sent": False,
+            "new_conversation": bool(fg_res.get("new_conversation")),
+            "fallback_clipboard": True,
+            "background": True,
+            "error": "No pude escribir en Antigravity en segundo plano (prompt copiado al portapapeles).",
+        }
+
+    return _send_prompt_foreground(
+        hwnd=hwnd,
+        clean_prompt=clean_prompt,
+        target_title=target_title,
+        new_conversation=new_conversation,
+        auto_send=auto_send,
+        just_launched=just_launched,
+    )
