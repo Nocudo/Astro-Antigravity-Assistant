@@ -1009,8 +1009,9 @@ class AssistantApp:
                 target_title: str = "",
                 new_conversation: bool = False,
                 auto_send: bool = True,
+                target_id: str = "",
             ) -> dict[str, Any]:
-                if not target_title and not new_conversation:
+                if not target_title and not target_id and not new_conversation:
                     parsed = parse_voice_command(prompt, wake_word=str(app.config.get("wake_word") or "astro"))
                     if parsed.get("action") == "open_app":
                         res = launch_local_app(
@@ -1025,6 +1026,7 @@ class AssistantApp:
                     target_title=target_title,
                     new_conversation=bool(new_conversation),
                     auto_send=bool(auto_send),
+                    target_id=str(target_id or ""),
                 )
 
             def start_voice(self) -> dict[str, Any]:
@@ -1370,15 +1372,17 @@ def run_self_test() -> int:
 
     assert _find_new_convo_button(_FakeHyperlinkWin(), (0, 0, 1280, 1020)) is not None
 
-    # Verify foreground recovery runs when silent background delivery fails
+    # Verify foreground recovery runs when API and silent background delivery both fail
     import backend.antigravity_bridge as agy_bridge
 
     orig_state = agy_bridge._ensure_antigravity_window_state
+    orig_api = agy_bridge._send_prompt_via_api
     orig_silent = agy_bridge._send_prompt_silent
     orig_fg = agy_bridge._send_prompt_foreground
     fg_calls: list[dict[str, Any]] = []
     try:
         agy_bridge._ensure_antigravity_window_state = lambda **_kw: (99999, False)
+        agy_bridge._send_prompt_via_api = lambda **_kw: None
         agy_bridge._send_prompt_silent = lambda **_kw: (None, True)
 
         def _fake_fg(**kw: Any) -> dict[str, Any]:
@@ -1397,10 +1401,155 @@ def run_self_test() -> int:
         agy_bridge._send_prompt_foreground = lambda **_kw: {"ok": False, "new_conversation": False, "fallback_clipboard": True}
         fail_res = agy_bridge.send_prompt_to_antigravity("Prueba fallo", background=True)
         assert fail_res.get("ok") is False and fail_res.get("fallback_clipboard") is True
+
+        # API-first delivery must succeed even when window is minimized/missing UIA (hwnd=None)
+        agy_bridge._ensure_antigravity_window_state = lambda **_kw: (None, False)
+        agy_bridge._send_prompt_via_api = lambda **_kw: {
+            "ok": True,
+            "sent": True,
+            "new_conversation": True,
+            "fallback_clipboard": False,
+            "background": True,
+            "transport": "api",
+        }
+        api_first_res = agy_bridge.send_prompt_to_antigravity("Pon modo guitarra", new_conversation=True, background=True)
+        assert api_first_res.get("ok") is True and api_first_res.get("transport") == "api"
     finally:
         agy_bridge._ensure_antigravity_window_state = orig_state
+        agy_bridge._send_prompt_via_api = orig_api
         agy_bridge._send_prompt_silent = orig_silent
         agy_bridge._send_prompt_foreground = orig_fg
+
+    # Verify narrow/collapsed-sidebar (<640px) chat input detection without w_left + 120 rejection
+    from backend.antigravity_bridge import _find_chat_input
+
+    class _FakeNarrowComposer(_FakeElem):
+        def descendants(self, **_kw: Any) -> list[Any]:
+            return []
+
+    class _FakeNarrowWin:
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            if kwargs.get("control_type") == "ComboBox":
+                # Simulated 638x487 window where sidebar collapsed and composer starts at w_left + 20
+                return [_FakeNarrowComposer("Message input", "ComboBox", _FakeRect(653, 410, 1255, 455), cls="cursor-text")]
+            return []
+
+    narrow_box = _find_chat_input(_FakeNarrowWin(), (633, 0, 1271, 487))
+    assert narrow_box is not None, "Must find Message input even in narrow (<640px) collapsed-sidebar window"
+
+    # Verify direct Antigravity Connect HTTP+JSON API client (hub selection, state parsing, HTTP RPCs, title resolution)
+    import http.server
+    import tempfile
+    from backend.antigravity_api import (
+        LiveHubInfo,
+        _select_live_hub_from_files,
+        match_conversation_id,
+        read_auto_execution_policy,
+        read_last_selected_model,
+        read_send_message_shortcut,
+        resolve_default_project_id,
+        resolve_effective_model,
+        send_existing_conversation_prompt,
+        send_new_conversation_prompt,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        dead_hub = td / "hub_11111.json"
+        live_hub_file = td / "hub_22222.json"
+        dead_hub.write_text(json.dumps({"pid": 999999, "httpPort": 11111, "httpsPort": 11110, "csrfToken": "dead"}), encoding="utf-8")
+        live_hub_file.write_text(json.dumps({"pid": 4242, "httpPort": 22222, "httpsPort": 22221, "csrfToken": "tok-live"}), encoding="utf-8")
+        picked_hub = _select_live_hub_from_files([dead_hub, live_hub_file], ls_pids={4242: 100}, agy_pids={100})
+        assert picked_hub is not None and picked_hub.http_port == 22222 and picked_hub.csrf_token == "tok-live"
+        assert _select_live_hub_from_files([dead_hub], ls_pids={4242: 100}, agy_pids={100}) is None
+
+        pbtxt = td / "antigravity_state.pbtxt"
+        pbtxt.write_text('agent_onboarding_completed: AGENT_ONBOARDING_STATE_COMPLETED\nlast_selected_agent_model:  MODEL_PLACEHOLDER_M528\n', encoding="utf-8")
+        assert read_last_selected_model(pbtxt) == "MODEL_PLACEHOLDER_M528"
+
+        cfg_p = td / "config.json"
+        cfg_p.write_text(json.dumps({"userSettings": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"}}), encoding="utf-8")
+        assert read_auto_execution_policy(cfg_p) == "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
+
+        app_st = td / "app_storage.json"
+        app_st.write_text(json.dumps({"sendMessageShortcut": "modEnter", "new-convo-last-selected-project": "missing-proj"}), encoding="utf-8")
+        assert read_send_message_shortcut(app_st) == "modEnter"
+        assert resolve_default_project_id(app_storage_path=app_st, projects_dir=td) == "outside-of-project"
+
+        # Spin up a local mock Connect RPC server to verify model validation, CreateConversation fallback, and SendUserCascadeMessage
+        seen_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        class _MockHubHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                tok_hdr = self.headers.get("x-antigravity-csrf-token", "")
+                seen_calls.append((self.path, tok_hdr, body))
+                if self.path.endswith("/GetCascadeModelConfigData"):
+                    resp = {
+                        "defaultOverrideModelConfig": {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                        "clientModelConfigs": [{"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M528"}}],
+                    }
+                    code = 200
+                elif self.path.endswith("/CreateConversation"):
+                    if body.get("model") == "BAD_MODEL":
+                        resp = {"code": "invalid_argument", "message": "bad model"}
+                        code = 400
+                    else:
+                        resp = {"conversation": {"id": "conv-created-123"}}
+                        code = 200
+                elif self.path.endswith("/SendUserCascadeMessage"):
+                    resp = {}
+                    code = 200
+                else:
+                    resp = {}
+                    code = 404
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHubHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            mock_hub = LiveHubInfo(pid=4242, http_port=srv.server_address[1], https_port=0, csrf_token="secret-csrf")
+            assert resolve_effective_model(mock_hub, state_path=pbtxt) == "MODEL_PLACEHOLDER_M528"
+
+            # Verify CreateConversation retries without model if a model ID is rejected
+            retried_res = send_new_conversation_prompt(mock_hub, "Pon modo guitarra", model="BAD_MODEL", project_id="outside-of-project")
+            assert retried_res is not None and retried_res["ok"] is True and retried_res["conversation_id"] == "conv-created-123"
+            assert any(c[0].endswith("/CreateConversation") and "model" not in c[2] for c in seen_calls)
+
+            # Verify SendUserCascadeMessage attaches cascadeId, text item, model, and CSRF header
+            existing_res = send_existing_conversation_prompt(
+                mock_hub,
+                cascade_id="437aaf8a-63a7-42aa-8a9a-953f554d827b",
+                prompt="Sigue aquí",
+                model="MODEL_PLACEHOLDER_M528",
+                auto_execution_policy="CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+            )
+            assert existing_res is not None and existing_res["ok"] is True and existing_res["new_conversation"] is False
+            msg_call = next(c for c in seen_calls if c[0].endswith("/SendUserCascadeMessage"))
+            assert msg_call[1] == "secret-csrf"
+            assert msg_call[2]["cascadeId"] == "437aaf8a-63a7-42aa-8a9a-953f554d827b"
+            assert msg_call[2]["items"] == [{"text": "Sigue aquí"}]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        convs_sample = [
+            {"id": "c-1", "annotations": {"title": "Modo Guitarra"}, "state": {}},
+            {"id": "c-2", "annotations": {"title": "Astro Antigravity Message Error Fix"}, "state": {}},
+        ]
+        assert match_conversation_id(convs_sample, target_id="c-1") == ("c-1", False)
+        assert match_conversation_id(convs_sample, window_title="Astro Antigravity Message...") == ("c-2", False)
+        assert match_conversation_id(convs_sample, window_title="Antigravity") == (None, True)
 
     print("[OK] Antigravity cold-launch bridge wait schedule & Chromium UIA wake-up verified")
 

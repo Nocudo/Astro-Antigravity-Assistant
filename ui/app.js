@@ -774,10 +774,12 @@
     if (!a) return;
 
     let targetTitle = "";
+    let targetId = "";
     let newConvo = false;
     if (state.targetMode === "__new__") newConvo = true;
     else if (state.targetMode.startsWith("conv:")) {
-      const conv = findConvById(state.targetMode.slice(5));
+      targetId = state.targetMode.slice(5);
+      const conv = findConvById(targetId);
       if (conv) targetTitle = conv.title;
     }
 
@@ -785,7 +787,7 @@
     $("sendPromptBtn").disabled = true;
     showToast("Enviando...", "ok");
     try {
-      const res = await a.send_prompt(text, targetTitle, newConvo, autoSend);
+      const res = await a.send_prompt(text, targetTitle, newConvo, autoSend, targetId);
       if (res && res.ok) {
         ta.value = "";
         autoResizeTextarea();
