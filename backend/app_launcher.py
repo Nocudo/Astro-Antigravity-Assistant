@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -216,6 +218,16 @@ APP_CATALOG: tuple[dict[str, Any], ...] = (
         "shortcuts": ("amplitube 5", "amplitube"),
     },
     {
+        "display": "Escenario Guitarra",
+        "aliases": ("escenario guitarra", "escenario", "consola guitarra"),
+        "shortcuts": ("escenario guitarra",),
+    },
+    {
+        "display": "Cantar con Diadema",
+        "aliases": ("cantar con diadema", "diadema", "cantar"),
+        "shortcuts": ("cantar con diadema",),
+    },
+    {
         "display": "Arduino IDE",
         "aliases": ("arduino", "arduino ide"),
         "shortcuts": ("arduino ide", "arduino"),
@@ -318,8 +330,6 @@ _MUSICA_RESOLVER_PATH = (
 
 
 def _load_musica_resolver() -> Any | None:
-    import sys
-
     sys_modules_key = "daniel_musica_resolver"
     cached = sys.modules.get(sys_modules_key)
     if cached is not None:
@@ -333,6 +343,177 @@ def _load_musica_resolver() -> Any | None:
     sys.modules[sys_modules_key] = module
     spec.loader.exec_module(module)
     return module
+
+
+_ESCENARIO_ROOT = Path.home() / ".gemini" / "antigravity" / "scratch" / "escenario_guitarra"
+_ESCENARIO_APP_PATH = _ESCENARIO_ROOT / "app.py"
+_AMPLITUBE_EXE_PATH = Path(r"C:\Program Files\IK Multimedia\AmpliTube 5\AmpliTube 5.exe")
+_GUITAR_CONVO_TITLE = "AmpliTube Chocolate Pedal Connection Fix"
+
+
+def _resolve_stage_pythonw() -> str:
+    candidates = (
+        Path.home() / "AppData" / "Local" / "Programs" / "Python" / "Python313" / "pythonw.exe",
+        Path.home() / "AppData" / "Local" / "Python" / "pythoncore-3.14-64" / "pythonw.exe",
+        Path(sys.executable).with_name("pythonw.exe"),
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    which_pw = shutil.which("pythonw")
+    return which_pw or sys.executable
+
+
+def _load_escenario_fast_boot() -> Any | None:
+    if not _ESCENARIO_ROOT.exists():
+        return None
+    if str(_ESCENARIO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ESCENARIO_ROOT))
+    try:
+        import core.fast_boot as fb  # type: ignore[import-not-found]
+
+        return fb
+    except Exception:
+        return None
+
+
+def _resolve_daniel_guitar_mode_spec() -> dict[str, Any] | None:
+    if not _ESCENARIO_APP_PATH.is_file():
+        return None
+    return {
+        "display": "Modo Guitarra",
+        "kind": "daniel_guitar_mode",
+        "target": _resolve_stage_pythonw(),
+        "args": [str(_ESCENARIO_APP_PATH)],
+        "escenario_app": str(_ESCENARIO_APP_PATH),
+        "pythonw_exe": _resolve_stage_pythonw(),
+        "amplitube_exe": str(_AMPLITUBE_EXE_PATH),
+    }
+
+
+def _sync_antigravity_and_warm_tile_bg(esc_hwnd: int) -> None:
+    """Keep Antigravity minimized off AmpliTube pedals and ensure warm Escenario tiling."""
+    import ctypes
+
+    try:
+        from backend.antigravity_bridge import (
+            _get_window_title,
+            find_antigravity_window,
+            open_conversation_in_antigravity,
+        )
+
+        agy_hwnd = find_antigravity_window()
+        if agy_hwnd:
+            user32 = ctypes.windll.user32
+            if not user32.IsIconic(agy_hwnd):
+                user32.ShowWindow(agy_hwnd, 6)  # SW_MINIMIZE
+                time.sleep(0.18)
+            title = _get_window_title(agy_hwnd).lower()
+            is_miguel2 = os.environ.get("COMPUTERNAME", "").strip().upper() == "MIGUEL2"
+            if is_miguel2 and "amplitube chocolate" not in title:
+                open_conversation_in_antigravity(_GUITAR_CONVO_TITLE, focus=False)
+                agy_after = find_antigravity_window()
+                if agy_after and not user32.IsIconic(agy_after):
+                    user32.ShowWindow(agy_after, 6)
+    except Exception:
+        pass
+
+    if esc_hwnd:
+        fb = _load_escenario_fast_boot()
+        if fb is not None:
+            from integrations.window_layout import find_window_by_title_substring, tile_with_amplitube  # type: ignore[import-not-found]
+
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                if find_window_by_title_substring(
+                    "amplitube 5",
+                    min_width=fb.AMP_MIN_MAIN_WIDTH,
+                    min_height=fb.AMP_MIN_MAIN_HEIGHT,
+                ):
+                    tile_with_amplitube(esc_hwnd, minimize_cantar=True)
+                    time.sleep(1.0)
+                    tile_with_amplitube(esc_hwnd, minimize_cantar=True)
+                    break
+                time.sleep(0.45)
+
+
+def _launch_daniel_guitar_mode(
+    spec: dict[str, Any],
+    close_cantar_fn: Callable[[], Any] | None = None,
+    prepare_amp_fn: Callable[[], Any] | None = None,
+    is_escenario_open_fn: Callable[[], int] | None = None,
+    focus_hwnd_fn: Callable[[int], Any] | None = None,
+    signal_tile_fn: Callable[[int], Any] | None = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    background_sync_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Launch AmpliTube 5 and Escenario Guitarra immediately in parallel without blocking."""
+    fb = _load_escenario_fast_boot()
+
+    if close_cantar_fn is not None:
+        close_cantar_fn()
+    elif fb is not None:
+        fb.close_standalone_cantar_fast()
+
+    if prepare_amp_fn is not None:
+        prepare_amp_fn()
+    elif fb is not None:
+        fb.prepare_and_launch_amplitube_if_needed()
+    elif _AMPLITUBE_EXE_PATH.is_file():
+        popen_fn([str(_AMPLITUBE_EXE_PATH)], cwd=str(_AMPLITUBE_EXE_PATH.parent), close_fds=True)
+
+    if is_escenario_open_fn is not None:
+        esc_hwnd = int(is_escenario_open_fn() or 0)
+    elif fb is not None:
+        import ctypes
+
+        esc_hwnd = int(ctypes.windll.user32.FindWindowW(None, fb.WINDOW_TITLE) or 0)
+    else:
+        esc_hwnd = 0
+
+    if esc_hwnd:
+        if focus_hwnd_fn is not None:
+            focus_hwnd_fn(esc_hwnd)
+        elif fb is not None:
+            from integrations.window_layout import restore_and_focus_window  # type: ignore[import-not-found]
+
+            restore_and_focus_window(esc_hwnd)
+
+        if signal_tile_fn is not None:
+            signal_tile_fn(esc_hwnd)
+        elif fb is not None:
+            from integrations.window_layout import find_window_by_title_substring, tile_with_amplitube  # type: ignore[import-not-found]
+
+            if find_window_by_title_substring(
+                "amplitube 5",
+                min_width=fb.AMP_MIN_MAIN_WIDTH,
+                min_height=fb.AMP_MIN_MAIN_HEIGHT,
+            ):
+                tile_with_amplitube(esc_hwnd, minimize_cantar=True)
+            fb.request_running_stage_tile()
+    else:
+        esc_app = str(spec["escenario_app"])
+        popen_fn(
+            [str(spec["pythonw_exe"]), esc_app],
+            cwd=str(Path(esc_app).parent),
+            close_fds=True,
+        )
+
+    if background_sync_fn is not None:
+        background_sync_fn()
+    else:
+        threading.Thread(
+            target=_sync_antigravity_and_warm_tile_bg,
+            args=(esc_hwnd,),
+            daemon=True,
+        ).start()
+
+    return {
+        "ok": True,
+        "display": spec["display"],
+        "kind": "daniel_guitar_mode",
+        "message": "Abriendo tu modo guitarra con AmpliTube 5 y Escenario Guitarra",
+    }
 
 
 def _resolve_daniel_music_spec(search_query: str = "") -> dict[str, Any] | None:
@@ -536,6 +717,10 @@ def resolve_app(app_query: str, search_query: str = "", auto_play: bool = False)
         return None
 
     clean_search = (search_query or "").strip()
+    if norm_q in ("modo_guitarra", "modo guitarra", "modo tocar guitarra", "sesion de guitarra", "sesion guitarra"):
+        guitar_spec = _resolve_daniel_guitar_mode_spec()
+        if guitar_spec is not None:
+            return guitar_spec
     if norm_q in ("musica_daniel", "musica daniel", "rock daniel"):
         daniel_spec = _resolve_daniel_music_spec(clean_search)
         if daniel_spec is not None:
@@ -648,6 +833,8 @@ def launch_local_app(app_query: str, search_query: str = "", auto_play: bool = F
     display = spec["display"]
 
     try:
+        if kind == "daniel_guitar_mode":
+            return _launch_daniel_guitar_mode(spec)
         if kind == "daniel_youtube_rock":
             return _launch_daniel_youtube_rock(spec)
         if kind in ("youtube_music_autoplay", "youtube_autoplay"):

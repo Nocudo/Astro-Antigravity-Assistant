@@ -9,7 +9,21 @@ from typing import Any
 from backend.app_launcher import resolve_app
 
 _AI_TASK_HINT_RE = re.compile(
-    r"\b(?:resume|resumen|analiza|explica|corrige|arregla|programa|crea|escribe|archivo|codigo|script|servidor|proyecto|bug|error|descarga|traduce|compara|refactoriza|configura|guarda|recuerda|cada vez)\b",
+    r"\b(?:resume|resumen|analiza|analizar|explica|explicar|corrige|corregir|arregla|arreglar|"
+    r"programa|programar|crea|crear|escribe|escribir|archivo|codigo|script|servidor|proyecto|"
+    r"bug|error|descarga|descargar|traduce|traducir|compara|comparar|refactoriza|refactorizar|"
+    r"configura|configurar|configures|modifica|modificar|cambia|cambiar|mejora|mejorar|"
+    r"optimiza|optimizar|acelera|acelerar|revisa|revisar|verifica|verificar|prueba|probar|"
+    r"instala|instalar|actualiza|actualizar|guarda|guardar|recuerda|recordar|"
+    r"como\s+funciona|por\s+que|cada\s+vez)\b",
+    re.IGNORECASE,
+)
+_DANIEL_GUITAR_MODE_RE = re.compile(
+    r"(?:^|\b)(?:(?:el|mi|al)\s+)?modo\s+(?:de\s+|para\s+)?(?:tocar\s+)?guitarra\b|"
+    r"(?:^|\b)(?:mi\s+)?sesion\s+(?:de\s+)?guitarra\b|"
+    r"^(?:(?:vamos\s+a|quiero|voy\s+a|a)\s+)?tocar(?:\s+la)?\s+guitarra$|"
+    r"\bamplitube\b.*\b(?:reproductor|escenario|conversacion\s+de\s+guitarra)\b|"
+    r"\bescenario\s+guitarra\b.*\bamplitube\b",
     re.IGNORECASE,
 )
 _GENERIC_MUSIC_QUERY_RE = re.compile(
@@ -204,6 +218,15 @@ def parse_voice_command(raw_text: str, wake_word: str = "astro") -> dict[str, An
     return {"action": "send_prompt", "prompt": stripped, "target_hint": ""}
 
 
+def _is_daniel_guitar_mode_request(norm_clean: str) -> bool:
+    """Return True when the utterance asks to launch/activate Daniel's guitar mode rig."""
+    if not norm_clean or "guitarra" not in norm_clean and "amplitube" not in norm_clean:
+        return False
+    if any(bad in norm_clean for bad in ("youtube", "spotify", "musica", "rock", "tutorial", "cancion", "pista")):
+        return False
+    return bool(_DANIEL_GUITAR_MODE_RE.search(norm_clean))
+
+
 def _is_daniel_rock_music_request(
     norm_clean: str,
     app_query: str = "",
@@ -295,6 +318,13 @@ def match_open_app_command(stripped: str) -> dict[str, Any] | None:
     ):
         app_query = "musica_daniel"
         search_query = clean
+        auto_play = True
+    elif _is_daniel_guitar_mode_request(norm_clean) and (
+        in_app is None
+        or _normalize(app_query) in ("modo guitarra", "modo tocar guitarra", "sesion de guitarra", "sesion guitarra")
+    ):
+        app_query = "modo_guitarra"
+        search_query = ""
         auto_play = True
 
     if not app_query:

@@ -1688,6 +1688,79 @@ def run_self_test() -> int:
 
     con_guard = parse_voice_command("Oye Astro con ese archivo revisa el bug")
     assert con_guard["action"] == "send_prompt", f"'con ese archivo' must not match music, got {con_guard}"
+
+    # Daniel fast guitar-mode routing assertions (direct local launch without Antigravity LLM roundtrip)
+    for guitar_phrase in (
+        "Astro modo guitarra",
+        "Astro pon modo guitarra",
+        "Astro abre modo guitarra de manera rápida por favor",
+        "Oye Astro activa el modo guitarra",
+        "Astro modo tocar guitarra",
+        "Astro pon el pc en modo tocar guitarra",
+        "Astro inicia mi sesión de guitarra",
+        "Astro abre mi sesión de guitarra",
+        "Astro sesión de guitarra",
+        "Astro vamos a tocar guitarra",
+        "Astro abre amplitube, el reproductor y mi conversación de guitarra",
+    ):
+        parsed_g = parse_voice_command(guitar_phrase)
+        assert parsed_g["action"] == "open_app", f"Expected open_app for {guitar_phrase!r}, got {parsed_g}"
+        assert parsed_g["app_query"] == "modo_guitarra", f"Expected modo_guitarra for {guitar_phrase!r}, got {parsed_g}"
+
+    for guitar_ai_phrase in (
+        "Astro puedes configurar el modo guitarra de manera que abra rápidamente",
+        "Astro arregla el modo guitarra",
+        "Astro por qué no abre el modo guitarra",
+        "Astro como funciona el modo guitarra",
+    ):
+        parsed_ai = parse_voice_command(guitar_ai_phrase)
+        assert parsed_ai["action"] == "send_prompt", f"Task/question must go to Antigravity for {guitar_ai_phrase!r}, got {parsed_ai}"
+
+    rock_guitar_music = parse_voice_command("Astro pon música de guitarra")
+    assert rock_guitar_music.get("app_query") != "modo_guitarra", f"Music must not hijack to guitar mode: {rock_guitar_music}"
+    amp_only = parse_voice_command("Astro abre AmpliTube")
+    assert amp_only["action"] == "open_app" and amp_only["display"] == "AmpliTube 5"
+    escenario_only = parse_voice_command("Astro abre Escenario Guitarra")
+    assert escenario_only["action"] == "open_app" and escenario_only["display"] == "Escenario Guitarra"
+
+    guitar_spec = resolve_app("modo_guitarra")
+    assert guitar_spec is not None and guitar_spec["kind"] == "daniel_guitar_mode", f"Expected daniel_guitar_mode, got {guitar_spec}"
+    assert guitar_spec["display"] == "Modo Guitarra"
+    assert Path(guitar_spec["escenario_app"]).name == "app.py"
+    assert Path(guitar_spec["pythonw_exe"]).exists()
+
+    from backend.app_launcher import _launch_daniel_guitar_mode
+
+    g_calls: list[list[str]] = []
+    g_bg: list[str] = []
+    g_res = _launch_daniel_guitar_mode(
+        guitar_spec,
+        close_cantar_fn=lambda: g_bg.append("close_cantar"),
+        prepare_amp_fn=lambda: g_bg.append("prepare_amp") or True,
+        is_escenario_open_fn=lambda: 0,
+        popen_fn=lambda cmd, **_kw: g_calls.append(list(cmd)),
+        background_sync_fn=lambda: g_bg.append("bg_sync"),
+    )
+    assert g_res.get("ok") is True and "Escenario Guitarra" in str(g_res.get("message", ""))
+    assert len(g_calls) == 1 and str(guitar_spec["escenario_app"]) in g_calls[0]
+    assert "close_cantar" in g_bg and "prepare_amp" in g_bg and "bg_sync" in g_bg
+
+    # Also test warm path when Escenario Guitarra is already open
+    g_calls.clear()
+    g_bg.clear()
+    g_warm = _launch_daniel_guitar_mode(
+        guitar_spec,
+        close_cantar_fn=lambda: g_bg.append("close_cantar"),
+        prepare_amp_fn=lambda: g_bg.append("prepare_amp") or False,
+        is_escenario_open_fn=lambda: 12345,
+        focus_hwnd_fn=lambda hwnd: g_bg.append(f"focus:{hwnd}"),
+        signal_tile_fn=lambda hwnd: g_bg.append(f"tile:{hwnd}"),
+        popen_fn=lambda cmd, **_kw: g_calls.append(list(cmd)),
+        background_sync_fn=lambda: g_bg.append("bg_sync"),
+    )
+    assert g_warm.get("ok") is True and g_calls == []
+    assert "focus:12345" in g_bg and "tile:12345" in g_bg
+
     print("[OK] Astro voice command parser assertions passed")
 
     tts = SpeechSynthesizer()
