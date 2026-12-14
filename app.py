@@ -69,6 +69,15 @@ logging.basicConfig(
 )
 LOG = logging.getLogger("antigravity_assistant")
 
+
+def _log_unhandled_exception(exc_type, exc_val, exc_tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    LOG.critical("Unhandled fatal exception in Astro", exc_info=(exc_type, exc_val, exc_tb))
+
+
+sys.excepthook = _log_unhandled_exception
+
 # Logical pixel sizes (pywebview create_window uses logical pixels; Win32 uses physical pixels)
 ORB_LOGICAL = 58
 DEFAULT_W_LOGICAL = 344
@@ -1073,9 +1082,10 @@ class AssistantApp:
         return JsApi()
 
     # ==================== START APPLICATION ====================
-    def run(self) -> int:
+    def run(self, from_startup: bool = False) -> int:
         if not self.guard.acquire():
-            focus_existing_assistant_window(APP_DISPLAY_NAME)
+            if not from_startup:
+                focus_existing_assistant_window(APP_DISPLAY_NAME)
             return 0
 
         threading.Thread(target=self._monitor_loop, name="MonitorLoop", daemon=True).start()
@@ -1890,6 +1900,13 @@ def run_self_test() -> int:
     assert norm_over_rms <= 0.135, f"Overdriven command PCM must be attenuated cleanly (got {norm_over_rms:.4f})"
     print("[OK] Command VAD hysteresis and peak-safe PCM normalization verified")
 
+    from backend.startup import build_startup_command, get_launcher_vbs_path
+
+    startup_cmd = build_startup_command(PROJECT_ROOT)
+    vbs_file = get_launcher_vbs_path()
+    assert vbs_file.exists() and "launch_astro.vbs" in startup_cmd, f"Unexpected startup cmd: {startup_cmd}"
+    vbs_txt = vbs_file.read_text(encoding="ascii", errors="ignore")
+    assert "app.py" in vbs_txt and "--from-startup" in vbs_txt, "VBS launcher missing app.py or --from-startup"
     print(f"[OK] Windows startup enabled: {is_startup_enabled()}")
     print("=== ALL SELF-TESTS PASSED ===")
     return 0
@@ -1901,6 +1918,7 @@ def main() -> int:
     parser.add_argument("--disable-startup", action="store_true", help="Quitar del inicio automático de Windows")
     parser.add_argument("--status-startup", action="store_true", help="Consultar si inicia con Windows")
     parser.add_argument("--self-test", action="store_true", help="Ejecutar pruebas automáticas sin ventana")
+    parser.add_argument("--from-startup", action="store_true", help="Lanzado automáticamente al iniciar Windows")
     args = parser.parse_args()
 
     if args.enable_startup:
@@ -1917,7 +1935,7 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    return AssistantApp().run()
+    return AssistantApp().run(from_startup=args.from_startup)
 
 
 if __name__ == "__main__":
