@@ -26,6 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wake_new_conversation": True,
     "wake_require_prefix": False,
     "include_cli_conversations": False,
+    "auto_update_enabled": True,
     "voice_language": "es-CO",
     "audio_device_index": None,
     "window_x": None,

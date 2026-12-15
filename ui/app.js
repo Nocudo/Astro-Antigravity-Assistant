@@ -7,6 +7,7 @@
     lastWakeMessage: "",
     audioDevices: [],
     startupEnabled: false,
+    appVersion: "",
     orbMode: false,
     lastRevision: -1,
     filterMode: "recent",
@@ -122,6 +123,11 @@
     $("autoSendBtn").title = autoSend ? "Auto-enviar (Enter automático)" : "Solo pegar (sin Enter)";
 
     $("setStartup").checked = Boolean(state.startupEnabled);
+    $("setAutoUpdate").checked = cfg.auto_update_enabled !== false;
+    const verLbl = $("appVersionLabel");
+    if (verLbl && state.appVersion) {
+      verLbl.textContent = `Versión actual (v${state.appVersion})`;
+    }
     $("setAutoBlur").checked = autoBlur;
     $("setAlwaysOnTop").checked = onTop;
     $("setToast").checked = cfg.toast_enabled !== false;
@@ -164,6 +170,7 @@
       if (res.config) {
         state.config = res.config;
         state.startupEnabled = Boolean(res.startup_enabled);
+        if (res.app_version) state.appVersion = res.app_version;
         applyConfigToUI();
       }
       renderWakeBanner();
@@ -1036,6 +1043,15 @@
       showToast((res && res.message) || "Actualizado", res && res.ok ? "ok" : "err");
     });
     $("setAutoBlur").addEventListener("change", (e) => updateConfig({ auto_collapse_on_blur: e.target.checked }));
+    $("setAutoUpdate").addEventListener("change", (e) => updateConfig({ auto_update_enabled: e.target.checked }));
+    $("checkUpdateBtn").addEventListener("click", async () => {
+      if (!api()) return;
+      showToast("Buscando actualizaciones en GitHub...", "ok");
+      const res = await api().check_updates();
+      if (res && res.ok) {
+        showToast(res.message || "Buscando actualizaciones...", "ok");
+      }
+    });
     $("setAlwaysOnTop").addEventListener("change", (e) => updateConfig({ always_on_top: e.target.checked }));
     $("setToast").addEventListener("change", (e) => updateConfig({ toast_enabled: e.target.checked }));
     $("setSound").addEventListener("change", (e) => updateConfig({ sound_enabled: e.target.checked }));

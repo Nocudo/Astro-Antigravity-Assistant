@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import winreg
 from pathlib import Path
 from typing import Callable
@@ -319,18 +320,28 @@ class SingleInstanceGuard:
         self._handle: int | None = None
         self.already_running = False
 
-    def acquire(self) -> bool:
+    def acquire(self, wait_sec: float = 0.0) -> bool:
         kernel32 = ctypes.windll.kernel32
         kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
         kernel32.CreateMutexW.restype = wt.HANDLE
-        handle = kernel32.CreateMutexW(None, False, self._name)
-        last_err = kernel32.GetLastError()
-        self._handle = handle
-        # ERROR_ALREADY_EXISTS = 183
-        if last_err == 183:
-            self.already_running = True
-            return False
-        return True
+        deadline = time.monotonic() + max(0.0, float(wait_sec))
+        while True:
+            handle = kernel32.CreateMutexW(None, False, self._name)
+            last_err = kernel32.GetLastError()
+            if last_err != 183:
+                self._handle = handle
+                self.already_running = False
+                return True
+            if handle:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                self._handle = None
+                self.already_running = True
+                return False
+            time.sleep(0.12)
 
     def release(self) -> None:
         if self._handle:

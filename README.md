@@ -23,6 +23,7 @@ Asistente flotante siempre visible y **controlado 100% por voz ("Astro")** para 
 - **Visor de Plan integrado y alertas**: timbre sintetizado + notificación nativa de Windows 11 cuando termina una conversación o queda un plan/pregunta pendiente.
 - **Siempre encima + Icono flotante**: al desenfocar se minimiza a un icono `58×58` (anillo giratorio cian si hay actividad, marco verde esmeralda si todo terminó, pulso cian/violeta cuando Astro te está escuchando).
 - **Inicio con Windows fácilmente removible**: desde **Configuración → Abrir al iniciar Windows**, la bandeja del sistema o `Quitar_Inicio_Windows.bat` / `Activar_Inicio_Windows.bat`.
+- **Actualización automática vía GitHub**: al iniciarse, Astro consulta `Nocudo/Astro-Antigravity-Assistant` (`main`), descarga e instala nuevas versiones automáticamente (preservando `.venv`, `models/` y tu configuración) y se reinicia con la versión actualizada para mantener varios dispositivos sincronizados.
 
 ## Uso rápido
 

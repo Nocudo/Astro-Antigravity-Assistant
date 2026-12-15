@@ -56,8 +56,11 @@ from backend.startup import (
     focus_existing_assistant_window,
     is_startup_enabled,
     set_startup_enabled,
+    write_startup_launcher,
 )
 from backend.tts import SpeechSynthesizer
+from backend.updater import check_and_install_update, spawn_updated_instance
+from backend.version import APP_VERSION
 from backend.voice_commands import build_spoken_status, parse_voice_command
 from backend.wake_assistant import WakeWordAssistant, ensure_vosk_model, is_vosk_model_ready
 
@@ -422,6 +425,8 @@ class AssistantApp:
         self._pending_ui_action: dict[str, Any] | None = None
         self._own_pids: set[int] = {os.getpid()}
         self._own_pids_refreshed_at: float = 0.0
+        self._update_lock = threading.Lock()
+        self._updating = False
 
         # Physical coordinates cache
         self._panel_rect_phys: tuple[int, int, int, int] | None = None
@@ -827,6 +832,9 @@ class AssistantApp:
         def _open_agy(_icon: Any, _item: Any) -> None:
             threading.Thread(target=open_conversation_in_antigravity, args=("",), daemon=True).start()
 
+        def _check_updates(_icon: Any, _item: Any) -> None:
+            self._check_updates_async(manual=True)
+
         def _quit(_icon: Any, _item: Any) -> None:
             self.shutdown()
 
@@ -864,6 +872,7 @@ class AssistantApp:
                 checked=lambda _item: is_startup_enabled(),
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Buscar actualizaciones", _check_updates),
             pystray.MenuItem("Enfocar Antigravity Desktop", _open_agy),
             pystray.MenuItem("Salir completamente", _quit),
         )
@@ -871,8 +880,47 @@ class AssistantApp:
         self.tray = pystray.Icon("antigravity_assistant", img, APP_DISPLAY_NAME, menu)
         threading.Thread(target=self.tray.run, name="TrayThread", daemon=True).start()
 
+    # ==================== AUTO-UPDATE VIA GITHUB ====================
+    def _check_updates_async(self, manual: bool = False) -> None:
+        def _worker() -> None:
+            with self._update_lock:
+                if self._updating or self._quitting:
+                    return
+                self._updating = True
+            try:
+                res = check_and_install_update(PROJECT_ROOT, force=manual)
+                status = res.get("status")
+                ver = str(res.get("version") or APP_VERSION)
+                if status == "updated":
+                    self.wake.set_transient_message(f"✓ Actualizado a v{ver}. Reiniciando...", 4.0)
+                    self.notifier.notify_event(
+                        {
+                            "kind": "completed",
+                            "title": f"Astro actualizado a v{ver}",
+                            "project_name": "Actualización GitHub",
+                            "summary": "Reiniciando automáticamente con la nueva versión.",
+                        },
+                        sound_enabled=bool(self.config.get("sound_enabled", True)),
+                        toast_enabled=bool(self.config.get("toast_enabled", True)),
+                    )
+                    time.sleep(0.85)
+                    self.shutdown(restart_after_update=True)
+                    return
+                if manual:
+                    if status == "up_to_date":
+                        self._play_wake_sound("sent")
+                        self.wake.set_transient_message(f"✓ Astro está al día (v{ver})", 3.2)
+                    else:
+                        self._play_wake_sound("cancel")
+                        self.wake.set_transient_message("No pude comprobar actualizaciones en GitHub", 3.2)
+            finally:
+                with self._update_lock:
+                    self._updating = False
+
+        threading.Thread(target=_worker, name="UpdateCheckWorker", daemon=True).start()
+
     # ==================== CLEAN SHUTDOWN ====================
-    def shutdown(self) -> None:
+    def shutdown(self, restart_after_update: bool = False) -> None:
         if self._quitting:
             return
         self._quitting = True
@@ -899,6 +947,11 @@ class AssistantApp:
             except Exception:
                 pass
         self.guard.release()
+        if restart_after_update:
+            try:
+                spawn_updated_instance(PROJECT_ROOT)
+            except Exception as exc:
+                LOG.warning("Failed to spawn updated Astro instance: %s", exc)
         os._exit(0)
 
     # ==================== JS <-> PYTHON BRIDGE API ====================
@@ -920,6 +973,7 @@ class AssistantApp:
                     "snapshot": snap,
                     "config": cfg,
                     "startup_enabled": is_startup_enabled(),
+                    "app_version": APP_VERSION,
                     "audio_devices": app._cached_audio_devices,
                     "wake_status": app.wake.get_status(),
                     "pending_ui_action": pending_action,
@@ -1076,6 +1130,10 @@ class AssistantApp:
                 )
                 return {"ok": True}
 
+            def check_updates(self) -> dict[str, Any]:
+                app._check_updates_async(manual=True)
+                return {"ok": True, "message": "Buscando actualizaciones en GitHub..."}
+
             def quit_app(self) -> dict[str, Any]:
                 threading.Thread(target=app.shutdown, daemon=True).start()
                 return {"ok": True}
@@ -1083,9 +1141,9 @@ class AssistantApp:
         return JsApi()
 
     # ==================== START APPLICATION ====================
-    def run(self, from_startup: bool = False) -> int:
-        if not self.guard.acquire():
-            if not from_startup:
+    def run(self, from_startup: bool = False, post_update: bool = False) -> int:
+        if not self.guard.acquire(wait_sec=2.0 if post_update else 0.0):
+            if not from_startup and not post_update:
                 focus_existing_assistant_window(APP_DISPLAY_NAME)
             return 0
 
@@ -1095,6 +1153,17 @@ class AssistantApp:
         self._start_tray()
         if bool(self.config.get("wake_word_enabled", True)):
             self.wake.start()
+        if post_update:
+            if is_startup_enabled():
+                try:
+                    write_startup_launcher(PROJECT_ROOT)
+                except Exception:
+                    pass
+            self.wake.set_transient_message(f"✓ Astro actualizado a v{APP_VERSION}", 4.0)
+        elif bool(self.config.get("auto_update_enabled", True)):
+            upd_timer = threading.Timer(1.2, self._check_updates_async, kwargs={"manual": False})
+            upd_timer.daemon = True
+            upd_timer.start()
 
         cfg = self.config.all()
         self._orb_mode = False
@@ -2002,6 +2071,156 @@ def run_self_test() -> int:
     vbs_txt = vbs_file.read_text(encoding="ascii", errors="ignore")
     assert "app.py" in vbs_txt and "--from-startup" in vbs_txt, "VBS launcher missing app.py or --from-startup"
     print(f"[OK] Windows startup enabled: {is_startup_enabled()}")
+
+    # Verify GitHub auto-updater (SHA validation, Zip-Slip rejection, syntax gate, atomic install, .venv preservation)
+    import io
+    import zipfile
+    from backend.updater import (
+        check_and_install_update,
+        is_valid_sha,
+        resolve_effective_local_sha,
+        safe_extract_zip,
+        validate_github_https_url,
+    )
+    from backend.version import APP_VERSION, GITHUB_BRANCH, GITHUB_OWNER, GITHUB_REPO
+
+    assert APP_VERSION and GITHUB_OWNER == "Nocudo" and GITHUB_REPO == "Astro-Antigravity-Assistant"
+    assert GITHUB_BRANCH == "main"
+    sha_v1 = "1" * 40
+    sha_v2 = "2" * 40
+    sha_bad_py = "3" * 40
+    assert is_valid_sha(sha_v1) and not is_valid_sha("not-a-sha") and not is_valid_sha("A" * 40)
+    assert validate_github_https_url("https://github.com/Nocudo/Astro-Antigravity-Assistant/archive/main.zip")
+    try:
+        validate_github_https_url("http://evil.example.com/archive.zip")
+        raise AssertionError("Must reject non-GitHub or insecure HTTP URLs")
+    except ValueError:
+        pass
+
+    with tempfile.TemporaryDirectory() as u_tmp:
+        ut = Path(u_tmp)
+        repo_dir = ut / "install"
+        (repo_dir / "backend").mkdir(parents=True)
+        (repo_dir / "ui").mkdir(parents=True)
+        (repo_dir / ".venv").mkdir()
+        (repo_dir / "models").mkdir()
+        (repo_dir / "app.py").write_text("print('v1')\n", encoding="utf-8")
+        (repo_dir / "requirements.txt").write_text("pywebview>=6.0\n", encoding="utf-8")
+        (repo_dir / "backend" / "__init__.py").write_text("", encoding="utf-8")
+        (repo_dir / "backend" / "version.py").write_text('APP_VERSION = "1.0.0"\n', encoding="utf-8")
+        (repo_dir / "backend" / "obsolete.py").write_text("# old file\n", encoding="utf-8")
+        (repo_dir / "ui" / "index.html").write_text("<html>v1</html>\n", encoding="utf-8")
+        (repo_dir / ".venv" / "keep.txt").write_text("keep-venv", encoding="utf-8")
+        (repo_dir / "models" / "keep.bin").write_text("keep-model", encoding="utf-8")
+        (repo_dir / "custom_local.lnk").write_text("shortcut", encoding="utf-8")
+        state_file = ut / "update_state.json"
+
+        assert resolve_effective_local_sha(repo_dir, {"installed_sha": sha_v1, "base_git_head": None, "project_root": str(repo_dir.resolve())}, None) == sha_v1
+        assert resolve_effective_local_sha(repo_dir, {"installed_sha": sha_v1, "base_git_head": "a" * 40, "project_root": str(repo_dir.resolve())}, "b" * 40) == "b" * 40
+        assert resolve_effective_local_sha(repo_dir, {"installed_sha": sha_v2, "base_git_head": "a" * 40, "project_root": str(repo_dir.resolve())}, "a" * 40) == sha_v2
+
+        # Zip-Slip traversal protection
+        slip_zip = ut / "slip.zip"
+        with zipfile.ZipFile(slip_zip, "w") as zf:
+            zf.writestr("Astro-root/../../escaped.txt", "pwned")
+        try:
+            safe_extract_zip(slip_zip, ut / "slip_out")
+            raise AssertionError("safe_extract_zip must reject path traversal")
+        except ValueError:
+            pass
+
+        def _build_archive_bytes(sha: str, app_src: str, ver: str, include_new: bool = True) -> bytes:
+            bio = io.BytesIO()
+            prefix = f"Nocudo-Astro-Antigravity-Assistant-{sha[:7]}"
+            with zipfile.ZipFile(bio, "w") as zf:
+                zf.writestr(f"{prefix}/app.py", app_src)
+                zf.writestr(f"{prefix}/requirements.txt", "pywebview>=6.0\n")
+                zf.writestr(f"{prefix}/backend/__init__.py", "")
+                zf.writestr(f"{prefix}/backend/version.py", f'APP_VERSION = "{ver}"\n')
+                if include_new:
+                    zf.writestr(f"{prefix}/backend/new_feature.py", "VALUE = 42\n")
+                zf.writestr(f"{prefix}/ui/index.html", f"<html>{ver}</html>\n")
+            return bio.getvalue()
+
+        mock_remote = {"sha": sha_bad_py, "archive": _build_archive_bytes(sha_bad_py, "def broken(:\n", "9.9.9")}
+
+        class _MockGhHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.endswith("/commits/main"):
+                    body = json.dumps({"sha": mock_remote["sha"], "commit": {"message": "Update test"}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.endswith(f"/{mock_remote['sha']}.zip"):
+                    blob = mock_remote["archive"]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        gh_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockGhHandler)
+        threading.Thread(target=gh_srv.serve_forever, daemon=True).start()
+        try:
+            gh_base = f"http://127.0.0.1:{gh_srv.server_address[1]}"
+            # 1) Corrupted upstream Python must fail syntax check and NOT overwrite live files
+            bad_res = check_and_install_update(
+                project_root=repo_dir,
+                state_path=state_file,
+                staging_root=ut / "staging",
+                commits_url=f"{gh_base}/repos/Nocudo/Astro-Antigravity-Assistant/commits/main",
+                archive_url_template=f"{gh_base}/Nocudo/Astro-Antigravity-Assistant/archive/{{sha}}.zip",
+                allow_untrusted_urls=True,
+                prev_files_seed=["app.py", "backend/obsolete.py"],
+            )
+            assert bad_res["ok"] is False and bad_res["status"] == "error"
+            assert (repo_dir / "app.py").read_text(encoding="utf-8") == "print('v1')\n"
+
+            # 2) Valid upstream update applies atomically, preserves .venv/models/.lnk, removes obsolete tracked file
+            mock_remote["sha"] = sha_v2
+            mock_remote["archive"] = _build_archive_bytes(sha_v2, "print('v2')\n", "1.2.0")
+            ok_res = check_and_install_update(
+                project_root=repo_dir,
+                state_path=state_file,
+                staging_root=ut / "staging",
+                commits_url=f"{gh_base}/repos/Nocudo/Astro-Antigravity-Assistant/commits/main",
+                archive_url_template=f"{gh_base}/Nocudo/Astro-Antigravity-Assistant/archive/{{sha}}.zip",
+                allow_untrusted_urls=True,
+                force=True,
+                prev_files_seed=["app.py", "backend/obsolete.py"],
+            )
+            assert ok_res["ok"] is True and ok_res["status"] == "updated", f"Expected updated, got {ok_res}"
+            assert ok_res["version"] == "1.2.0"
+            assert (repo_dir / "app.py").read_text(encoding="utf-8") == "print('v2')\n"
+            assert (repo_dir / "backend" / "new_feature.py").is_file()
+            assert not (repo_dir / "backend" / "obsolete.py").exists()
+            assert (repo_dir / ".venv" / "keep.txt").read_text(encoding="utf-8") == "keep-venv"
+            assert (repo_dir / "models" / "keep.bin").read_text(encoding="utf-8") == "keep-model"
+            assert (repo_dir / "custom_local.lnk").read_text(encoding="utf-8") == "shortcut"
+
+            # 3) Immediate second check sees sha_v2 already installed -> up_to_date
+            again_res = check_and_install_update(
+                project_root=repo_dir,
+                state_path=state_file,
+                staging_root=ut / "staging",
+                commits_url=f"{gh_base}/repos/Nocudo/Astro-Antigravity-Assistant/commits/main",
+                archive_url_template=f"{gh_base}/Nocudo/Astro-Antigravity-Assistant/archive/{{sha}}.zip",
+                allow_untrusted_urls=True,
+            )
+            assert again_res["ok"] is True and again_res["status"] == "up_to_date", f"Expected up_to_date, got {again_res}"
+        finally:
+            gh_srv.shutdown()
+            gh_srv.server_close()
+
+    print("[OK] GitHub auto-updater integrity, Zip-Slip, syntax gate, and atomic apply verified")
     print("=== ALL SELF-TESTS PASSED ===")
     return 0
 
@@ -2013,6 +2232,8 @@ def main() -> int:
     parser.add_argument("--status-startup", action="store_true", help="Consultar si inicia con Windows")
     parser.add_argument("--self-test", action="store_true", help="Ejecutar pruebas automáticas sin ventana")
     parser.add_argument("--from-startup", action="store_true", help="Lanzado automáticamente al iniciar Windows")
+    parser.add_argument("--post-update", action="store_true", help="Reinicio automático tras aplicar actualización")
+    parser.add_argument("--check-update", action="store_true", help="Buscar e instalar actualización desde GitHub")
     args = parser.parse_args()
 
     if args.enable_startup:
@@ -2026,10 +2247,14 @@ def main() -> int:
     if args.status_startup:
         print("ENABLED" if is_startup_enabled() else "DISABLED")
         return 0
+    if args.check_update:
+        res = check_and_install_update(PROJECT_ROOT, force=True)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if args.self_test:
         return run_self_test()
 
-    return AssistantApp().run(from_startup=args.from_startup)
+    return AssistantApp().run(from_startup=args.from_startup, post_update=args.post_update)
 
 
 if __name__ == "__main__":
