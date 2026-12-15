@@ -21,7 +21,8 @@ _AI_TASK_HINT_RE = re.compile(
 _DANIEL_GUITAR_MODE_RE = re.compile(
     r"(?:^|\b)(?:(?:el|mi|al)\s+)?modo\s+(?:de\s+|para\s+)?(?:tocar\s+)?guitarra\b|"
     r"(?:^|\b)(?:mi\s+)?sesion\s+(?:de\s+)?guitarra\b|"
-    r"^(?:(?:vamos\s+a|quiero|voy\s+a|a)\s+)?tocar(?:\s+la)?\s+guitarra$|"
+    r"^(?:(?:vamos\s+a|quiero|voy\s+a|a)\s+)?tocar(?:\s+la)?\s+guitarra(?:\s+(?:ahora|ya|hoy|un\s+rato))?$|"
+    r"(?:^|\b)(?:abre|abrir|abreme|inicia|lanza|pon|ponme)\s+(?:el\s+|la\s+)?guitarra$|"
     r"\bamplitube\b.*\b(?:reproductor|escenario|conversacion\s+de\s+guitarra)\b|"
     r"\bescenario\s+guitarra\b.*\bamplitube\b",
     re.IGNORECASE,
@@ -222,7 +223,22 @@ def _is_daniel_guitar_mode_request(norm_clean: str) -> bool:
     """Return True when the utterance asks to launch/activate Daniel's guitar mode rig."""
     if not norm_clean or "guitarra" not in norm_clean and "amplitube" not in norm_clean:
         return False
-    if any(bad in norm_clean for bad in ("youtube", "spotify", "musica", "rock", "tutorial", "cancion", "pista")):
+    if any(
+        bad in norm_clean
+        for bad in (
+            "youtube",
+            "spotify",
+            "musica",
+            "rock",
+            "tutorial",
+            "cancion",
+            "pista",
+            "acordes",
+            "partitura",
+            "tablatura",
+            "clase",
+        )
+    ):
         return False
     return bool(_DANIEL_GUITAR_MODE_RE.search(norm_clean))
 

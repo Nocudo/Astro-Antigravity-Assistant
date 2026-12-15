@@ -656,7 +656,7 @@ class AssistantApp:
         self.tts.speak(
             text,
             on_start=lambda: self.wake.mute_for(12.0),
-            on_end=lambda: self.wake.mute_for(0.6),
+            on_end=lambda: self.wake.set_mute_for(0.6),
         )
 
     def _handle_wake_command(self, raw_text: str) -> None:
@@ -1026,6 +1026,7 @@ class AssistantApp:
                         res = launch_local_app(
                             parsed.get("app_query") or "",
                             search_query=parsed.get("search_query") or "",
+                            auto_play=bool(parsed.get("auto_play")),
                         )
                         LOG.info("HUD local app launch: %s -> %s", parsed.get("display"), res)
                         return res
@@ -1712,10 +1713,21 @@ def run_self_test() -> int:
         "Astro sesión de guitarra",
         "Astro vamos a tocar guitarra",
         "Astro abre amplitube, el reproductor y mi conversación de guitarra",
+        "Astro abre guitarra",
+        "Astro quiero abrir modo guitarra",
+        "Astro te solicito abrir modo guitarra",
+        "Astro vamos a tocar guitarra hoy",
     ):
         parsed_g = parse_voice_command(guitar_phrase)
         assert parsed_g["action"] == "open_app", f"Expected open_app for {guitar_phrase!r}, got {parsed_g}"
         assert parsed_g["app_query"] == "modo_guitarra", f"Expected modo_guitarra for {guitar_phrase!r}, got {parsed_g}"
+
+    for guitar_neg_phrase in (
+        "Astro abre tutorial de guitarra",
+        "Astro busca acordes de guitarra",
+    ):
+        parsed_gn = parse_voice_command(guitar_neg_phrase)
+        assert parsed_gn.get("app_query") != "modo_guitarra", f"Tutorial/chords must not hijack to guitar mode: {parsed_gn}"
 
     for guitar_ai_phrase in (
         "Astro puedes configurar el modo guitarra de manera que abra rápidamente",
@@ -1895,9 +1907,91 @@ def run_self_test() -> int:
     norm_noise = np.frombuffer(_normalize_command_pcm(noise_only.tobytes(), noise_floor=0.004), dtype=np.int16)
     norm_noise_rms = float(np.sqrt(np.mean((norm_noise.astype(np.float32) / 32768.0) ** 2)))
     assert norm_noise_rms < 0.010, f"Ambient noise-only command PCM must not be boosted (got {norm_noise_rms:.4f})"
+    quiet_room_speech = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.0078 * 32768.0).astype(np.int16)
+    norm_qr = np.frombuffer(_normalize_command_pcm(quiet_room_speech.tobytes(), noise_floor=0.0022), dtype=np.int16)
+    norm_qr_rms = float(np.sqrt(np.mean((norm_qr.astype(np.float32) / 32768.0) ** 2)))
+    assert norm_qr_rms >= 0.040, f"Soft 0.0055 RMS speech in 0.0022 quiet room must receive 8x boost (got {norm_qr_rms:.4f})"
     norm_over = np.frombuffer(_normalize_command_pcm(overdriven.tobytes(), noise_floor=0.01), dtype=np.int16)
     norm_over_rms = float(np.sqrt(np.mean((norm_over.astype(np.float32) / 32768.0) ** 2)))
     assert norm_over_rms <= 0.135, f"Overdriven command PCM must be attenuated cleanly (got {norm_over_rms:.4f})"
+
+    # Verify continuous post-wake speech handover, pre-chime queue rescue, quiet far-field VAD, and TTS unmute
+    from backend.wake_assistant import (
+        _StreamingHighPassFilter as _WakeHpf,
+        _collect_pre_chime_speech,
+        _extract_post_wake_samples,
+        _should_rescue_quiet_command,
+    )
+
+    t_2s = np.arange(32000, dtype=np.float32) / 16000.0
+    cont_buf = (np.sin(2.0 * math.pi * 400.0 * t_2s) * 0.002 * 32768.0).astype(np.int16)
+    cont_buf[14400:28800] = (np.sin(2.0 * math.pi * 400.0 * t_2s[:14400]) * 0.025 * 32768.0).astype(np.int16)
+    wake_words = [
+        {"word": "hola", "start": 0.15, "end": 0.42, "conf": 0.95},
+        {"word": "astro", "start": 0.45, "end": 0.78, "conf": 0.96},
+        {"word": "abre", "start": 0.92, "end": 1.35, "conf": 0.92},
+    ]
+    post_tail = _extract_post_wake_samples(
+        cont_buf,
+        words=wake_words,
+        wake_end_sec=0.78,
+        wake_word="astro",
+        min_speech_rms=0.006,
+    )
+    assert post_tail is not None and post_tail.size >= 14000, f"Continuous speech after 'astro' must be preserved, got {None if post_tail is None else post_tail.size}"
+
+    paused_buf = (np.sin(2.0 * math.pi * 400.0 * t_2s[:22400]) * 0.0018 * 32768.0).astype(np.int16)
+    paused_words = [
+        {"word": "hola", "start": 0.15, "end": 0.42, "conf": 0.95},
+        {"word": "astro", "start": 0.45, "end": 0.78, "conf": 0.96},
+    ]
+    assert _extract_post_wake_samples(
+        paused_buf,
+        words=paused_words,
+        wake_end_sec=0.78,
+        wake_word="astro",
+        min_speech_rms=0.006,
+    ) is None, "Silent pause after 'astro' must not inject phantom pre-roll"
+
+    # Pre-chime queue chunks recorded during Stage-2 verification must be retained when they contain speech
+    q_hpf = _WakeHpf(cutoff_hz=100.0, sample_rate=16000)
+    speech_chunk = (np.sin(2.0 * math.pi * 400.0 * np.arange(1600, dtype=np.float32) / 16000.0) * 0.022 * 32768.0).astype(np.int16)
+    silent_chunk = (np.sin(2.0 * math.pi * 400.0 * np.arange(1600, dtype=np.float32) / 16000.0) * 0.0018 * 32768.0).astype(np.int16)
+    wake_probe._drain_audio_queue()
+    wake_probe._audio_queue.put_nowait(speech_chunk)
+    wake_probe._audio_queue.put_nowait(silent_chunk)
+    kept_pre = _collect_pre_chime_speech(
+        wake_probe._audio_queue,
+        q_hpf,
+        speech_thresh=0.006,
+        force_keep=False,
+    )
+    assert len(kept_pre) == 2, f"Speech arriving during Stage-2 verification must not be drained away (got {len(kept_pre)})"
+
+    wake_probe._drain_audio_queue()
+    wake_probe._audio_queue.put_nowait(silent_chunk)
+    kept_silent = _collect_pre_chime_speech(
+        wake_probe._audio_queue,
+        q_hpf,
+        speech_thresh=0.006,
+        force_keep=False,
+    )
+    assert kept_silent == [], f"Pure silence in pre-chime queue must not start capture (got {len(kept_silent)})"
+
+    soft_start, soft_keep = _compute_cmd_thresholds(wake_voice_rms=0.0097, bg_median=0.0025, noise_floor=0.0025)
+    assert soft_start <= 0.0068 and soft_keep <= 0.0055, f"Quiet far-field wake (0.0097) needs lower start/keep floors, got start={soft_start}, keep={soft_keep}"
+
+    soft_cmd = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.0065 * 32768.0).astype(np.int16)
+    assert _should_rescue_quiet_command(soft_cmd, noise_floor=0.0025, decoded_words=[{"word": "abre"}]) is True
+    room_silence = (np.sin(2.0 * math.pi * 400.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.0018 * 32768.0).astype(np.int16)
+    assert _should_rescue_quiet_command(room_silence, noise_floor=0.0025, decoded_words=[]) is False
+    hum_only = (np.sin(2.0 * math.pi * 60.0 * np.arange(8000, dtype=np.float32) / 16000.0) * 0.020 * 32768.0).astype(np.int16)
+    assert _should_rescue_quiet_command(hum_only, noise_floor=0.0025, decoded_words=[]) is False
+
+    wake_probe.mute_for(12.0)
+    wake_probe.set_mute_for(0.2)
+    assert wake_probe._mute_until <= time.time() + 0.5, "set_mute_for after TTS end must release long 12s safety mute"
+
     print("[OK] Command VAD hysteresis and peak-safe PCM normalization verified")
 
     from backend.startup import build_startup_command, get_launcher_vbs_path

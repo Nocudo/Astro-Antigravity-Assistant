@@ -245,13 +245,49 @@ def _normalize_wake_samples(samples: np.ndarray, peak_rms: float, noise_floor: f
     return _apply_gain_int16(samples, gain)
 
 
+def _chunk_rms(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+    f = samples.astype(np.float32) / 32768.0
+    return float(np.sqrt(np.mean(f * f)))
+
+
+def _peak_frame_rms_arr(samples: np.ndarray, frame_len: int = 1600) -> float:
+    if samples.size == 0:
+        return 0.0
+    f = samples.astype(np.float32) / 32768.0
+    if f.size <= frame_len:
+        return float(np.sqrt(np.mean(f * f)))
+    n_frames = f.size // frame_len
+    blocks = f[: n_frames * frame_len].reshape(n_frames, frame_len)
+    return float(np.max(np.sqrt(np.mean(blocks * blocks, axis=1))))
+
+
+def _speech_band_ratio_arr(samples: np.ndarray, sample_rate: int = 16000) -> float:
+    """Measure share of acoustic energy in the human speech band (120-3800 Hz)."""
+    if samples.size < 320:
+        return 0.0
+    f = samples.astype(np.float32) / 32768.0
+    f = f - float(np.mean(f))
+    energy = float(np.sum(f * f))
+    if energy <= 1e-9:
+        return 0.0
+    spec = np.abs(np.fft.rfft(f)) ** 2
+    freqs = np.fft.rfftfreq(f.size, d=1.0 / float(sample_rate))
+    total = float(np.sum(spec))
+    if total <= 1e-12:
+        return 0.0
+    band_mask = (freqs >= 120.0) & (freqs <= 3800.0)
+    return float(np.sum(spec[band_mask])) / total
+
+
 def _compute_cmd_thresholds(
     wake_voice_rms: float,
     bg_median: float,
     noise_floor: float,
 ) -> tuple[float, float]:
     """Compute adaptive (start, keep) RMS thresholds with hysteresis for quiet far-field and noisy rooms."""
-    nf = max(0.003, float(noise_floor))
+    nf = max(0.0020, float(noise_floor))
     bg = max(nf, float(bg_median))
     wv = max(0.0, float(wake_voice_rms))
     start_upper = max(0.048, wv * 0.42)
@@ -261,7 +297,101 @@ def _compute_cmd_thresholds(
     keep_adaptive = max(bg * 1.15 + 0.0020, nf * 1.25 + 0.0020)
     keep_thresh = max(0.0068, min(start_thresh * 0.85, keep_adaptive))
     keep_thresh = min(start_thresh, max(keep_thresh, bg * 1.10 + 0.0018))
+
+    if 0.0 < wv <= 0.018 and bg <= 0.0065:
+        quiet_start = max(0.0048, bg * 1.35 + 0.0016, min(start_thresh, wv * 0.42))
+        start_thresh = min(start_thresh, quiet_start)
+        keep_thresh = max(0.0040, min(keep_thresh, start_thresh * 0.82))
+        keep_thresh = min(start_thresh, max(keep_thresh, bg * 1.10 + 0.0012))
     return start_thresh, keep_thresh
+
+
+def _extract_post_wake_samples(
+    samples: np.ndarray,
+    words: list[dict[str, Any]],
+    wake_end_sec: float,
+    wake_word: str = "astro",
+    min_speech_rms: float = 0.006,
+    sample_rate: int = 16000,
+) -> np.ndarray | None:
+    """Extract continuous post-wake command audio already captured in wake_ring after the wake word."""
+    if wake_end_sec <= 0.0 or samples.size == 0:
+        return None
+    start_idx = int(round((float(wake_end_sec) + 0.06) * sample_rate))
+    if start_idx >= samples.size:
+        return None
+    tail = samples.reshape(-1)[start_idx:]
+    if tail.size < int(0.10 * sample_rate):
+        return None
+
+    accepted_wake = {wake_word, f"{wake_word}s"}
+    has_post_words = any(
+        float(w.get("start") or 0.0) >= (wake_end_sec - 0.02)
+        and str(w.get("word") or "").strip().lower() not in accepted_wake
+        for w in words
+    )
+    tail_peak = _peak_frame_rms_arr(tail, 1600)
+    if has_post_words and tail_peak >= min_speech_rms * 0.75:
+        return tail.astype(np.int16, copy=True)
+    if tail.size >= int(0.15 * sample_rate) and tail_peak >= min_speech_rms:
+        if _speech_band_ratio_arr(tail, sample_rate) >= 0.38:
+            return tail.astype(np.int16, copy=True)
+    return None
+
+
+def _collect_pre_chime_speech(
+    audio_queue: queue.Queue[np.ndarray],
+    hpf: _StreamingHighPassFilter,
+    speech_thresh: float,
+    force_keep: bool = False,
+    pre_roll_max: int = 2,
+) -> list[np.ndarray]:
+    """Drain audio queued during Stage-2 verification while keeping any active speech frames."""
+    collected: list[np.ndarray] = []
+    pre_roll: list[np.ndarray] = []
+    started = bool(force_keep)
+    while not audio_queue.empty():
+        try:
+            raw = audio_queue.get_nowait()
+        except queue.Empty:
+            break
+        chunk = hpf.process(raw).reshape(-1)
+        if started:
+            collected.append(chunk)
+            continue
+        pre_roll.append(chunk)
+        if len(pre_roll) > max(0, pre_roll_max):
+            pre_roll.pop(0)
+        if _chunk_rms(chunk) >= speech_thresh:
+            collected.extend(pre_roll)
+            pre_roll.clear()
+            started = True
+    return collected
+
+
+def _passes_quiet_speech_prefilter(
+    samples: np.ndarray,
+    noise_floor: float,
+    sample_rate: int = 16000,
+) -> bool:
+    """Fast local acoustic check: reject silence/hum while allowing soft speech above room noise."""
+    if samples.size < int(0.30 * sample_rate):
+        return False
+    if _peak_frame_rms_arr(samples, 1600) < max(0.0040, float(noise_floor) * 1.50):
+        return False
+    return _speech_band_ratio_arr(samples, sample_rate) >= 0.42
+
+
+def _should_rescue_quiet_command(
+    samples: np.ndarray,
+    noise_floor: float,
+    decoded_words: list[dict[str, Any]] | None = None,
+    sample_rate: int = 16000,
+) -> bool:
+    """Return True when a sub-threshold buffer contains soft far-field speech above room noise."""
+    if not _passes_quiet_speech_prefilter(samples, noise_floor=noise_floor, sample_rate=sample_rate):
+        return False
+    return bool(decoded_words) or _peak_frame_rms_arr(samples, 1600) >= max(0.0075, float(noise_floor) * 2.2)
 
 
 def _normalize_command_pcm(
@@ -276,11 +406,12 @@ def _normalize_command_pcm(
     if samples.size == 0:
         return pcm_bytes
 
+    dyn_floor = max(0.0045, min(0.0075, float(noise_floor) * 1.75))
     ref_rms, max_abs = _active_speech_ref_rms(
         samples,
         noise_floor=noise_floor,
         frame_len=frame_len,
-        min_floor=0.0075,
+        min_floor=dyn_floor,
         nf_mult=1.75,
         pct=60.0,
     )
@@ -433,6 +564,11 @@ class WakeWordAssistant:
     def mute_for(self, seconds: float) -> None:
         with self._lock:
             self._mute_until = max(self._mute_until, time.time() + max(0.0, float(seconds)))
+
+    def set_mute_for(self, seconds: float) -> None:
+        """Set exact remaining mute horizon (used when TTS finishes early before safety timeout)."""
+        with self._lock:
+            self._mute_until = time.time() + max(0.0, float(seconds))
 
     def set_transient_message(self, msg: str, duration: float = 3.5) -> None:
         with self._lock:
@@ -630,31 +766,11 @@ class WakeWordAssistant:
     @staticmethod
     def _speech_band_ratio(samples: np.ndarray, sample_rate: int = 16000) -> float:
         """Measure share of acoustic energy in the human speech band (120-3800 Hz)."""
-        if samples.size < 320:
-            return 0.0
-        f = samples.astype(np.float32) / 32768.0
-        f = f - float(np.mean(f))
-        energy = float(np.sum(f * f))
-        if energy <= 1e-9:
-            return 0.0
-        spec = np.abs(np.fft.rfft(f)) ** 2
-        freqs = np.fft.rfftfreq(f.size, d=1.0 / float(sample_rate))
-        total = float(np.sum(spec))
-        if total <= 1e-12:
-            return 0.0
-        band_mask = (freqs >= 120.0) & (freqs <= 3800.0)
-        return float(np.sum(spec[band_mask])) / total
+        return _speech_band_ratio_arr(samples, sample_rate=sample_rate)
 
     @staticmethod
     def _peak_frame_rms(samples: np.ndarray, frame_len: int = 1600) -> float:
-        if samples.size == 0:
-            return 0.0
-        f = samples.astype(np.float32) / 32768.0
-        if f.size <= frame_len:
-            return float(np.sqrt(np.mean(f * f)))
-        n_frames = f.size // frame_len
-        blocks = f[: n_frames * frame_len].reshape(n_frames, frame_len)
-        return float(np.max(np.sqrt(np.mean(blocks * blocks, axis=1))))
+        return _peak_frame_rms_arr(samples, frame_len=frame_len)
 
     @staticmethod
     def _decode_open_vosk(
@@ -732,7 +848,7 @@ class WakeWordAssistant:
         band_ratio: float,
         require_prefix: bool,
         s1_conf: float,
-    ) -> tuple[bool, str] | None:
+    ) -> tuple[bool, str, float] | None:
         ww = self._wake_word
         accepted_tokens = {ww, f"{ww}s"}
         for idx, item in enumerate(words):
@@ -740,7 +856,8 @@ class WakeWordAssistant:
             if word not in accepted_tokens:
                 continue
             conf = float(item.get("conf") or 0.0)
-            dur = float(item.get("end") or 0.0) - float(item.get("start") or 0.0)
+            end_sec = float(item.get("end") or 0.0)
+            dur = end_sec - float(item.get("start") or 0.0)
             if dur < 0.12 or dur > 1.40:
                 continue
 
@@ -756,11 +873,92 @@ class WakeWordAssistant:
                 continue
 
             if conf >= 0.35:
-                return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})"
+                return True, f"{full_text} (conf={conf:.2f}, prefix={has_prefix}, band={band_ratio:.2f})", end_sec
             if not require_prefix and ww == "astro" and s1_conf >= 0.88:
-                return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})"
-            return False, f"low_conf:{full_text}:{conf:.2f}"
+                return True, f"{full_text} (s1_rescue={s1_conf:.2f}, band={band_ratio:.2f})", end_sec
+            return False, f"low_conf:{full_text}:{conf:.2f}", 0.0
         return None
+
+    def _verify_wake_open_vocab_detailed(
+        self,
+        open_rec: vosk.KaldiRecognizer,
+        samples: np.ndarray,
+        noise_floor: float,
+        require_prefix: bool,
+        s1_conf: float = 0.0,
+        from_final: bool = False,
+        min_tail_rms: float = 0.005,
+    ) -> tuple[bool, str, np.ndarray | None]:
+        """Stage-2 verification returning (ok, reason, optional_continuous_post_wake_tail)."""
+        if samples.size < 1600:
+            return False, "too_short", None
+
+        peak_rms = self._peak_frame_rms(samples, self.BLOCKSIZE)
+        if peak_rms < self._wake_rms_thresh(noise_floor):
+            return False, f"low_rms:{peak_rms:.4f}", None
+
+        band_ratio = self._speech_band_ratio(samples, self.SAMPLE_RATE)
+        if band_ratio < 0.35:
+            return False, f"non_speech_band:{band_ratio:.2f}", None
+
+        slices: list[tuple[np.ndarray, float, float]] = [(samples, peak_rms, band_ratio)]
+        if samples.size > 24000:
+            tail = samples[-25600:]
+            tail_peak = self._peak_frame_rms(tail, self.BLOCKSIZE)
+            if tail_peak >= self._wake_rms_thresh(noise_floor):
+                tail_band = self._speech_band_ratio(tail, self.SAMPLE_RATE)
+                if tail_band >= 0.35:
+                    slices.append((tail, tail_peak, tail_band))
+
+        decoded: list[tuple[np.ndarray, str, list[str], list[dict[str, Any]], float, float]] = []
+        for sl, sl_peak, sl_band in slices:
+            open_samples = _normalize_wake_samples(sl, peak_rms=sl_peak, noise_floor=noise_floor)
+            full_text, words = self._decode_open_vosk(open_rec, open_samples, frame_len=self.BLOCKSIZE)
+            direct = self._scan_open_wake_tokens(words, full_text, sl_band, require_prefix, s1_conf)
+            if direct is not None:
+                ok_direct, reason_direct, wake_end_sec = direct
+                if ok_direct:
+                    post_tail = _extract_post_wake_samples(
+                        sl,
+                        words=words,
+                        wake_end_sec=wake_end_sec,
+                        wake_word=self._wake_word,
+                        min_speech_rms=min_tail_rms,
+                        sample_rate=self.SAMPLE_RATE,
+                    )
+                    return True, reason_direct, post_tail
+                if len(slices) == 1:
+                    return False, reason_direct, None
+            word_list = [str(w.get("word") or "").strip().lower() for w in words if str(w.get("word") or "").strip()]
+            decoded.append((sl, full_text, word_list, words, sl_peak, sl_band))
+
+        if not require_prefix:
+            for sl, full_text, word_list, words, sl_peak, sl_band in decoded:
+                fallback = self._match_wake_fallback(
+                    word_list=word_list,
+                    full_text=full_text,
+                    peak_rms=sl_peak,
+                    noise_floor=noise_floor,
+                    band_ratio=sl_band,
+                    s1_conf=s1_conf,
+                    from_final=from_final,
+                )
+                if fallback is not None:
+                    fb_ok, fb_reason = fallback
+                    if fb_ok:
+                        fb_end = float(words[-1].get("end") or 0.0) if words else 0.0
+                        post_tail = _extract_post_wake_samples(
+                            sl,
+                            words=words,
+                            wake_end_sec=fb_end,
+                            wake_word=self._wake_word,
+                            min_speech_rms=min_tail_rms,
+                            sample_rate=self.SAMPLE_RATE,
+                        )
+                        return True, fb_reason, post_tail
+                    return False, fb_reason, None
+
+        return False, f"no_wake_in_open:{decoded[0][1]}", None
 
     def _verify_wake_open_vocab(
         self,
@@ -772,52 +970,15 @@ class WakeWordAssistant:
         from_final: bool = False,
     ) -> tuple[bool, str]:
         """Stage-2 verification: energy, speech-band spectrum, symmetric AGC, and open-vocab confidence."""
-        if samples.size < 1600:
-            return False, "too_short"
-
-        peak_rms = self._peak_frame_rms(samples, self.BLOCKSIZE)
-        if peak_rms < self._wake_rms_thresh(noise_floor):
-            return False, f"low_rms:{peak_rms:.4f}"
-
-        band_ratio = self._speech_band_ratio(samples, self.SAMPLE_RATE)
-        if band_ratio < 0.35:
-            return False, f"non_speech_band:{band_ratio:.2f}"
-
-        slices: list[tuple[np.ndarray, float, float]] = [(samples, peak_rms, band_ratio)]
-        if samples.size > 24000:
-            tail = samples[-25600:]
-            tail_peak = self._peak_frame_rms(tail, self.BLOCKSIZE)
-            if tail_peak >= self._wake_rms_thresh(noise_floor):
-                tail_band = self._speech_band_ratio(tail, self.SAMPLE_RATE)
-                if tail_band >= 0.35:
-                    slices.append((tail, tail_peak, tail_band))
-
-        decoded: list[tuple[str, list[str], float, float]] = []
-        for sl, sl_peak, sl_band in slices:
-            open_samples = _normalize_wake_samples(sl, peak_rms=sl_peak, noise_floor=noise_floor)
-            full_text, words = self._decode_open_vosk(open_rec, open_samples, frame_len=self.BLOCKSIZE)
-            direct = self._scan_open_wake_tokens(words, full_text, sl_band, require_prefix, s1_conf)
-            if direct is not None:
-                if direct[0] or len(slices) == 1:
-                    return direct
-            word_list = [str(w.get("word") or "").strip().lower() for w in words if str(w.get("word") or "").strip()]
-            decoded.append((full_text, word_list, sl_peak, sl_band))
-
-        if not require_prefix:
-            for full_text, word_list, sl_peak, sl_band in decoded:
-                fallback = self._match_wake_fallback(
-                    word_list=word_list,
-                    full_text=full_text,
-                    peak_rms=sl_peak,
-                    noise_floor=noise_floor,
-                    band_ratio=sl_band,
-                    s1_conf=s1_conf,
-                    from_final=from_final,
-                )
-                if fallback is not None:
-                    return fallback
-
-        return False, f"no_wake_in_open:{decoded[0][0]}"
+        ok, reason, _post_tail = self._verify_wake_open_vocab_detailed(
+            open_rec=open_rec,
+            samples=samples,
+            noise_floor=noise_floor,
+            require_prefix=require_prefix,
+            s1_conf=s1_conf,
+            from_final=from_final,
+        )
+        return ok, reason
 
     def _stage1_final_hit(self, res: dict[str, Any], peak_rms: float, noise_floor: float) -> float:
         if peak_rms < self._wake_rms_thresh(noise_floor):
@@ -861,6 +1022,136 @@ class WakeWordAssistant:
                 pass
         return ""
 
+    def _maybe_rescue_quiet_command(
+        self,
+        open_rec: vosk.KaldiRecognizer,
+        cmd_chunks: list[np.ndarray],
+        raw_noise_floor: float,
+    ) -> bool:
+        """Check whether sub-threshold captured chunks actually hold soft speech above room noise."""
+        if not cmd_chunks:
+            return False
+        merged = np.concatenate(cmd_chunks, axis=0).reshape(-1)
+        if not _passes_quiet_speech_prefilter(merged, noise_floor=raw_noise_floor, sample_rate=self.SAMPLE_RATE):
+            return False
+        norm_pcm = _normalize_command_pcm(merged.tobytes(), noise_floor=raw_noise_floor, frame_len=self.BLOCKSIZE)
+        _text, words = self._decode_open_vosk(
+            open_rec,
+            np.frombuffer(norm_pcm, dtype=np.int16),
+            frame_len=self.BLOCKSIZE,
+        )
+        return _should_rescue_quiet_command(
+            merged,
+            noise_floor=raw_noise_floor,
+            decoded_words=words,
+            sample_rate=self.SAMPLE_RATE,
+        )
+
+    def _capture_command_chunks(
+        self,
+        hpf: _StreamingHighPassFilter,
+        open_rec: vosk.KaldiRecognizer,
+        post_tail: np.ndarray | None,
+        wake_voice_rms: float,
+        raw_bg_median: float,
+        raw_noise_floor: float,
+    ) -> tuple[bool, float, float, list[np.ndarray]]:
+        """Capture command audio seamlessly after wake detection, preserving continuous speech."""
+        cmd_start_thresh, cmd_keep_thresh = _compute_cmd_thresholds(
+            wake_voice_rms=wake_voice_rms,
+            bg_median=raw_bg_median,
+            noise_floor=raw_noise_floor,
+        )
+        pre_chime = _collect_pre_chime_speech(
+            self._audio_queue,
+            hpf,
+            speech_thresh=cmd_keep_thresh,
+            force_keep=(post_tail is not None),
+        )
+        cmd_chunks: list[np.ndarray] = []
+        if post_tail is not None and post_tail.size > 0:
+            cmd_chunks.append(post_tail.reshape(-1))
+        cmd_chunks.extend(pre_chime)
+
+        init_loud = sum(1 for c in pre_chime if _chunk_rms(c) >= cmd_keep_thresh)
+        speech_started = (post_tail is not None and post_tail.size > 0) or init_loud >= 2
+        consecutive_loud = max(2, init_loud) if speech_started else init_loud
+
+        if self._on_play_sound:
+            try:
+                self._on_play_sound("wake")
+            except Exception:
+                pass
+
+        # Brief window after wake chime: keep pre-roll on onset or append continuously if speech already began
+        time.sleep(0.04 if speech_started else 0.09)
+        pre_roll: list[np.ndarray] = []
+        while not self._audio_queue.empty():
+            try:
+                post_chunk = hpf.process(self._audio_queue.get_nowait()).reshape(-1)
+            except queue.Empty:
+                break
+            c_rms = _chunk_rms(post_chunk)
+            if cmd_chunks:
+                cmd_chunks.append(post_chunk)
+                if c_rms >= cmd_keep_thresh:
+                    consecutive_loud += 1
+                    if consecutive_loud >= 2:
+                        speech_started = True
+            else:
+                pre_roll.append(post_chunk)
+                if len(pre_roll) > 2:
+                    pre_roll.pop(0)
+                if c_rms >= cmd_start_thresh:
+                    cmd_chunks.extend(pre_roll)
+                    pre_roll.clear()
+                    consecutive_loud += 1
+                    if consecutive_loud >= 2:
+                        speech_started = True
+
+        if not cmd_chunks and pre_roll:
+            cmd_chunks.extend(pre_roll)
+
+        listen_start = time.monotonic()
+        last_voice_ts = listen_start
+
+        while not self._stop_event.is_set() and not self._paused and self._enabled:
+            cur_t = time.monotonic()
+            if not speech_started and (cur_t - listen_start) > self.CMD_START_TIMEOUT_SEC:
+                break
+            if speech_started and (cur_t - last_voice_ts) > self.CMD_SILENCE_TIMEOUT_SEC:
+                break
+            if (cur_t - listen_start) > self.CMD_MAX_DURATION_SEC:
+                break
+
+            try:
+                c_chunk = hpf.process(self._audio_queue.get(timeout=0.2)).reshape(-1)
+            except queue.Empty:
+                continue
+
+            c_rms = _chunk_rms(c_chunk)
+            scaled = min(1.0, c_rms * 10.0)
+            with self._lock:
+                self._level = 0.55 * self._level + 0.45 * scaled
+
+            active_thresh = cmd_keep_thresh if (speech_started or consecutive_loud > 0) else cmd_start_thresh
+            if c_rms >= active_thresh:
+                consecutive_loud += 1
+                last_voice_ts = cur_t
+                if not speech_started and consecutive_loud >= 2:
+                    speech_started = True
+            else:
+                consecutive_loud = 0
+
+            cmd_chunks.append(c_chunk)
+
+        capture_dur = time.monotonic() - listen_start
+        if not speech_started and not self._stop_event.is_set() and not self._paused and self._enabled:
+            if self._maybe_rescue_quiet_command(open_rec, cmd_chunks, raw_noise_floor):
+                speech_started = True
+        used_thresh = cmd_keep_thresh if speech_started else cmd_start_thresh
+        return speech_started, capture_dur, used_thresh, cmd_chunks
+
     def _run_loop(self) -> None:
         vosk.SetLogLevel(-1)
         with self._lock:
@@ -881,6 +1172,7 @@ class WakeWordAssistant:
         wake_rec = self._build_wake_recognizer()
         open_rec = self._build_open_recognizer()
         hpf = _StreamingHighPassFilter(cutoff_hz=100.0, sample_rate=self.SAMPLE_RATE)
+        raw_noise_floor = 0.004
         noise_floor = 0.006
         stream_gain = 1.0
         ambient_rms: list[float] = []
@@ -937,8 +1229,11 @@ class WakeWordAssistant:
             if len(ambient_rms) > 40:  # ~4s rolling window tracks quiet troughs reliably even during speech/music
                 ambient_rms.pop(0)
             if len(ambient_rms) >= 5:
-                noise_floor = max(0.004, min(0.045, float(np.percentile(ambient_rms, 15))))
+                p15 = float(np.percentile(ambient_rms, 15))
+                raw_noise_floor = max(0.0018, min(0.045, p15))
+                noise_floor = max(0.004, raw_noise_floor)
             else:
+                raw_noise_floor = max(0.0018, min(0.045, 0.9 * raw_noise_floor + 0.1 * rms))
                 noise_floor = max(0.004, min(0.045, 0.9 * noise_floor + 0.1 * rms))
 
             recent_rms.append(rms)
@@ -986,15 +1281,16 @@ class WakeWordAssistant:
 
             partial_wake_hits = 0
 
-            # Mandatory Stage-2 open-vocabulary + spectral verification
+            # Mandatory Stage-2 open-vocabulary + spectral verification (preserving any continuous post-wake tail)
             ring_samples = np.concatenate(wake_ring, axis=0) if wake_ring else flat
-            ok_wake, reason = self._verify_wake_open_vocab(
+            ok_wake, reason, post_tail = self._verify_wake_open_vocab_detailed(
                 open_rec=open_rec,
                 samples=ring_samples,
                 noise_floor=noise_floor,
                 require_prefix=req_prefix,
                 s1_conf=s1_conf,
                 from_final=from_final,
+                min_tail_rms=max(0.0046, raw_noise_floor * 1.5),
             )
             if not ok_wake:
                 if from_final:
@@ -1010,8 +1306,12 @@ class WakeWordAssistant:
 
             LOG.info("Wake confirmed (%s) rms=%.4f nf=%.4f", reason, peak_recent_rms, noise_floor)
             wake_voice_rms = peak_recent_rms
-            bg_median = float(np.percentile(ambient_rms, 55)) if len(ambient_rms) >= 5 else noise_floor
+            raw_bg_median = max(
+                raw_noise_floor,
+                float(np.percentile(ambient_rms, 55)) if len(ambient_rms) >= 5 else raw_noise_floor,
+            )
             wake_ring.clear()
+            recent_rms.clear()
 
             # ==================== WAKE TRIGGERED -> CAPTURE HANDS-FREE COMMAND ====================
             self._last_wake_ts = now
@@ -1020,75 +1320,20 @@ class WakeWordAssistant:
                 self._state = "listening"
                 self._level = 0.15
 
-            if self._on_play_sound:
-                try:
-                    self._on_play_sound("wake")
-                except Exception:
-                    pass
-
-            # Drain only pre-trigger frames queued before wake; do NOT prepend wake_ring (avoids "-tro" tail bleed)
-            self._drain_audio_queue()
-            hpf.reset()
-
-            cmd_start_thresh, cmd_keep_thresh = _compute_cmd_thresholds(
+            speech_started, capture_dur, used_thresh, cmd_chunks = self._capture_command_chunks(
+                hpf=hpf,
+                open_rec=open_rec,
+                post_tail=post_tail,
                 wake_voice_rms=wake_voice_rms,
-                bg_median=bg_median,
-                noise_floor=noise_floor,
+                raw_bg_median=raw_bg_median,
+                raw_noise_floor=raw_noise_floor,
             )
-            cmd_chunks: list[np.ndarray] = []
-
-            # Brief 90ms window after chime: discard quiet frames, preserve immediate continuous speech!
-            time.sleep(0.09)
-            while not self._audio_queue.empty():
-                try:
-                    post_chunk = hpf.process(self._audio_queue.get_nowait())
-                except queue.Empty:
-                    break
-                post_rms = float(np.sqrt(np.mean(post_chunk.astype(np.float32) ** 2))) / 32768.0
-                if post_rms >= cmd_start_thresh or cmd_chunks:
-                    cmd_chunks.append(post_chunk)
-
-            speech_started = len(cmd_chunks) >= 2
-            consecutive_loud = len(cmd_chunks)
-            listen_start = time.monotonic()
-            last_voice_ts = listen_start
-
-            while not self._stop_event.is_set() and not self._paused and self._enabled:
-                cur_t = time.monotonic()
-                if not speech_started and (cur_t - listen_start) > self.CMD_START_TIMEOUT_SEC:
-                    break
-                if speech_started and (cur_t - last_voice_ts) > self.CMD_SILENCE_TIMEOUT_SEC:
-                    break
-                if (cur_t - listen_start) > self.CMD_MAX_DURATION_SEC:
-                    break
-
-                try:
-                    c_chunk = hpf.process(self._audio_queue.get(timeout=0.2))
-                except queue.Empty:
-                    continue
-
-                c_rms = float(np.sqrt(np.mean(c_chunk.astype(np.float32) ** 2))) / 32768.0
-                scaled = min(1.0, c_rms * 10.0)
-                with self._lock:
-                    self._level = 0.55 * self._level + 0.45 * scaled
-
-                active_thresh = cmd_keep_thresh if (speech_started or consecutive_loud > 0) else cmd_start_thresh
-                if c_rms >= active_thresh:
-                    consecutive_loud += 1
-                    last_voice_ts = cur_t
-                    if not speech_started and consecutive_loud >= 2:
-                        speech_started = True
-                else:
-                    consecutive_loud = 0
-
-                cmd_chunks.append(c_chunk)
 
             if self._stop_event.is_set() or self._paused or not self._enabled:
                 continue
 
-            capture_dur = time.monotonic() - listen_start
             if not speech_started:
-                LOG.info("Wake capture done: speech=False dur=%.1fs thresh=%.4f -> text=''", capture_dur, cmd_start_thresh)
+                LOG.info("Wake capture done: speech=False dur=%.1fs thresh=%.4f -> text=''", capture_dur, used_thresh)
                 if self._on_play_sound:
                     try:
                         self._on_play_sound("cancel")
@@ -1096,38 +1341,38 @@ class WakeWordAssistant:
                         pass
                 self.set_transient_message("No te escuché", 2.4)
                 with self._lock:
-                    self._state = "ready"
+                    self._mute_until = max(self._mute_until, time.time() + 0.45)
+            else:
+                with self._lock:
+                    self._state = "processing"
                     self._level = 0.0
-                continue
+                    lang = self._language
 
-            with self._lock:
-                self._state = "processing"
-                self._level = 0.0
-                lang = self._language
+                merged_pcm = np.concatenate(cmd_chunks, axis=0).tobytes()
+                text = self._transcribe_pcm(merged_pcm, lang, noise_floor=raw_noise_floor)
+                LOG.info("Wake capture done: speech=True dur=%.1fs thresh=%.4f -> text=%r", capture_dur, used_thresh, text)
 
-            merged_pcm = np.concatenate(cmd_chunks, axis=0).tobytes()
-            text = self._transcribe_pcm(merged_pcm, lang, noise_floor=noise_floor)
-            LOG.info("Wake capture done: speech=True dur=%.1fs thresh=%.4f -> text=%r", capture_dur, cmd_keep_thresh, text)
+                with self._lock:
+                    self._last_heard = text
+                    self._mute_until = max(self._mute_until, time.time() + 0.5)
 
-            with self._lock:
-                self._last_heard = text
-                self._mute_until = max(self._mute_until, time.time() + 0.5)
-
-            if not text:
-                if self._on_play_sound:
+                if not text:
+                    if self._on_play_sound:
+                        try:
+                            self._on_play_sound("cancel")
+                        except Exception:
+                            pass
+                    self.set_transient_message("No entendí el audio", 2.6)
+                else:
                     try:
-                        self._on_play_sound("cancel")
+                        self._on_command_text(text)
                     except Exception:
                         pass
-                self.set_transient_message("No entendí el audio", 2.6)
-            else:
-                try:
-                    self._on_command_text(text)
-                except Exception:
-                    pass
 
-            # Drain audio accumulated during transcription/speech before resuming wake detection
+            # Unified post-capture reset so stale RMS/chime audio never leaks into the next wake check
             self._drain_audio_queue()
+            wake_ring.clear()
+            recent_rms.clear()
             hpf.reset()
             wake_rec.Reset()
             last_audio_at = time.monotonic()
